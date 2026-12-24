@@ -1,88 +1,76 @@
-"""Exact first-arrival times in a 1-D piecewise-linear velocity model (flat earth)."""
+"""Exact first-arrival times in a 1-D velocity model, independent of the eikonal solver.
+
+The model is flat and the velocity varies linearly with depth between the
+nodes of the profile. In such a layer a ray is a circular arc, and its
+horizontal range and travel time have closed forms. Rays are shot from the
+deeper of the two points with a dense set of take-off angles; the time at a
+given offset follows by interpolation.
+"""
+
 import numpy as np
 
 
-def _segment(p, v1, v2, dz):
-    """Horizontal distance and time of a ray crossing a layer (no turning). p: array."""
-    e1 = np.sqrt(np.maximum(1.0 - (p * v1)**2, 0.0))
-    e2 = np.sqrt(np.maximum(1.0 - (p * v2)**2, 0.0))
+def _cross_layer(p, v1, v2, dz):
+    """Horizontal range and time of rays with slowness p that cross a layer."""
+    e1 = np.sqrt(np.maximum(1.0 - (p * v1) ** 2, 0.0))
+    e2 = np.sqrt(np.maximum(1.0 - (p * v2) ** 2, 0.0))
     if abs(v2 - v1) < 1e-9 * v1:
-        return dz * p * v1 / e1, dz / (v1 * e1)
-    b = (v2 - v1) / dz
-    return (e1 - e2) / (p * b), np.log(v2 * (1.0 + e1) / (v1 * (1.0 + e2))) / b
+        with np.errstate(divide="ignore"):
+            return dz * p * v1 / e1, dz / (v1 * e1)
+    gradient = (v2 - v1) / dz
+    return (e1 - e2) / (p * gradient), np.log(v2 * (1.0 + e1) / (v1 * (1.0 + e2))) / gradient
 
 
-def traveltime_1d(z_nodes, v_nodes, z_src, z_rec, x, ntheta=40001):
-    """First-arrival time between depths z_src (deeper) and z_rec (shallower) at offsets x."""
-    z_nodes = np.asarray(z_nodes, float)
-    v_nodes = np.asarray(v_nodes, float)
-    assert z_src > z_rec
-    vfun = lambda z: np.interp(z, z_nodes, v_nodes)
-    zz = np.unique(np.concatenate([z_nodes, [z_src, z_rec]]))
-    vv = vfun(zz)
-    v_s = vfun(z_src)
-    theta = np.linspace(1e-6, np.pi - 1e-6, ntheta)
-    p = np.sin(theta) / v_s
-    X = np.zeros_like(p)
-    T = np.zeros_like(p)
-    ok = np.ones(p.shape, bool)
-    # part between receiver and source depth, common to both branches
-    for k in range(len(zz) - 1):
-        if zz[k] >= z_rec and zz[k + 1] <= z_src:
-            ok &= (p * max(vv[k], vv[k + 1]) < 1.0)
-            dx, dt = _segment(p, vv[k], vv[k + 1], zz[k + 1] - zz[k])
-            X += dx
-            T += dt
-    # downgoing rays: add twice the leg from the source down to the turning point
+def traveltime_1d(z_nodes, v_nodes, z_deep, z_shallow, offsets, n_angles=20001):
+    """First-arrival times between two depths at the given horizontal offsets.
+
+    Returns NaN where no ray stays inside the depth range of the profile.
+    """
+    z_nodes, v_nodes = np.asarray(z_nodes, float), np.asarray(v_nodes, float)
+    assert z_deep > z_shallow
+    z = np.unique(np.concatenate([z_nodes, [z_deep, z_shallow]]))
+    v = np.interp(z, z_nodes, v_nodes)
+    layers = list(zip(z[:-1], z[1:], v[:-1], v[1:], strict=True))
+
+    # Take-off angle at the deep point, measured from the upward vertical.
+    theta = np.linspace(0.0, np.pi, n_angles + 2)[1:-1]
+    p = np.sin(theta) / np.interp(z_deep, z_nodes, v_nodes)
+    valid = np.ones(p.shape, bool)
+    x, t = np.zeros_like(p), np.zeros_like(p)
+    t_vertical = 0.0
+
+    for top, bottom, v1, v2 in layers:
+        if top >= z_shallow and bottom <= z_deep:
+            valid &= p * max(v1, v2) < 1.0
+            dx, dt = _cross_layer(p, v1, v2, bottom - top)
+            x, t = x + dx, t + dt
+            t_vertical += _cross_layer(np.array([1e-12]), v1, v2, bottom - top)[1][0]
+
+    # Rays that leave the deep point downwards turn below it and come back up.
     down = theta > np.pi / 2
-    Xd = np.zeros_like(p)
-    Td = np.zeros_like(p)
     turned = np.zeros(p.shape, bool)
-    for k in range(len(zz) - 1):
-        if zz[k] < z_src:
+    for top, bottom, v1, v2 in layers:
+        if top < z_deep:
             continue
-        v1, v2, dz = vv[k], vv[k + 1], zz[k + 1] - zz[k]
-        full = down & ~turned & (p * v2 < 1.0)
-        dx, dt = _segment(p[full], v1, v2, dz)
-        Xd[full] += dx
-        Td[full] += dt
-        turn = down & ~turned & (p * v2 >= 1.0)
-        if turn.any():
-            b = (v2 - v1) / dz
-            e1 = np.sqrt(np.maximum(1.0 - (p[turn] * v1)**2, 0.0))
-            Xd[turn] += e1 / (p[turn] * b)
-            Td[turn] += np.log((1.0 + e1) / (p[turn] * v1)) / b
-            turned |= turn
-    ok &= ~down | turned
-    X = np.where(down, X + 2 * Xd, X)
-    T = np.where(down, T + 2 * Td, T)
-    X, T = X[ok], T[ok]
-    # vertical ray (p = 0)
-    t_vert = 0.0
-    for k in range(len(zz) - 1):
-        if zz[k] >= z_rec and zz[k + 1] <= z_src:
-            t_vert += _segment(np.array([1e-12]), vv[k], vv[k + 1], zz[k + 1] - zz[k])[1][0]
-    X = np.concatenate([[0.0], X])
-    T = np.concatenate([[t_vert], T])
-    x = np.atleast_1d(np.asarray(x, float))
-    out = np.full(x.shape, np.inf)
-    for i, xi in enumerate(x):
-        d = X - xi
-        idx = np.nonzero(d[:-1] * d[1:] <= 0.0)[0]
-        for j in idx:
+        crossing = down & ~turned & (p * v2 < 1.0)
+        dx, dt = _cross_layer(p[crossing], v1, v2, bottom - top)
+        x[crossing] += 2 * dx
+        t[crossing] += 2 * dt
+        turning = down & ~turned & (p * v2 >= 1.0)
+        if turning.any():
+            gradient = (v2 - v1) / (bottom - top)
+            e1 = np.sqrt(np.maximum(1.0 - (p[turning] * v1) ** 2, 0.0))
+            x[turning] += 2 * e1 / (p[turning] * gradient)
+            t[turning] += 2 * np.log((1.0 + e1) / (p[turning] * v1)) / gradient
+            turned |= turning
+    valid &= ~down | turned
+
+    x = np.concatenate([[0.0], x[valid]])
+    t = np.concatenate([[t_vertical], t[valid]])
+    times = np.full(np.shape(offsets), np.nan)
+    for i, offset in enumerate(np.atleast_1d(offsets)):
+        d = x - offset
+        for j in np.nonzero(d[:-1] * d[1:] <= 0.0)[0]:
             w = 0.0 if d[j] == d[j + 1] else d[j] / (d[j] - d[j + 1])
-            out[i] = min(out[i], T[j] + w * (T[j + 1] - T[j]))
-    return out
-
-
-if __name__ == '__main__':
-    # check against the closed form for a constant-gradient medium
-    v0, g = 4500.0, 0.2
-    z = np.linspace(-2000.0, 40000.0, 400)
-    zs, zr = 10000.0, -600.0
-    x = np.array([0.0, 100.0, 5e3, 15e3, 25e3, 35e3, 45e3])
-    r = np.hypot(x, zs - zr)
-    exact = np.arccosh(1.0 + g**2 * r**2 / (2.0 * (v0 + g * zs) * (v0 + g * zr))) / g
-    t = traveltime_1d(z, v0 + g * z, zs, zr, x)
-    print('max |ref - closed form| =', np.abs(t - exact).max(), 's')
-    print(np.c_[x / 1e3, t, exact])
+            times[i] = np.nanmin([times[i], t[j] + w * (t[j + 1] - t[j])])
+    return times

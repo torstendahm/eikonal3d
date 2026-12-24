@@ -18,10 +18,10 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
-from pyrocko import orthodrome
+from pyrocko import cake, orthodrome
 from scipy.ndimage import map_coordinates
 
-from .config import ModelBuilder
+from .config import ModelBuilderConfig
 from .solver import Grid
 
 logger = logging.getLogger(__name__)
@@ -52,7 +52,9 @@ class VelocityModel:
     @property
     def axes(self) -> list[np.ndarray]:
         """Node coordinates in east, north and depth direction."""
-        return [o + self.spacing * np.arange(n) for o, n in zip(self.origin, self.vp.shape)]
+        return [
+            o + self.spacing * np.arange(n) for o, n in zip(self.origin, self.vp.shape, strict=True)
+        ]
 
     def grid(self, phase: str) -> Grid:
         """Velocity grid of phase 'P' or 'S'."""
@@ -64,11 +66,15 @@ class VelocityModel:
         north, east = orthodrome.latlon_to_ne_numpy(self.lat, self.lon, lat, lon)
         return np.column_stack([east, north, depth])
 
-    def inside(self, points: np.ndarray, margin_nodes: int = 2) -> np.ndarray:
-        """Mask of the points that are at least `margin_nodes` away from the model boundary."""
+    def inside(self, points: np.ndarray) -> np.ndarray:
+        """Mask of the points inside the model.
+
+        The solver needs odd node counts and ignores the last plane of nodes
+        along an axis with an even count; points beyond it count as outside.
+        """
         index = (points - self.origin) / self.spacing
-        upper = np.array(self.vp.shape) - 1 - margin_nodes
-        return np.all((index >= margin_nodes) & (index <= upper), axis=1)
+        shape = np.array(self.vp.shape)
+        return np.all((index >= 0) & (index <= shape - 1 - (shape + 1) % 2), axis=1)
 
     def resampled(self, spacing: float) -> VelocityModel:
         """Trilinear interpolation onto a grid with a different node spacing."""
@@ -138,30 +144,33 @@ def _read_grid(header: Path) -> tuple[tuple, np.ndarray]:
     return geometry, velocity
 
 
-def build_model(config: ModelBuilder) -> VelocityModel:
-    """Create a model from a 1-D background profile and Gaussian anomalies."""
+def build_model(config: ModelBuilderConfig) -> VelocityModel:
+    """Create a model from a 1-D background model (pyrocko.cake) and Gaussian anomalies."""
     ranges = (config.east_range, config.north_range, config.depth_range)
     origin = np.array([r[0] for r in ranges])
     # An odd number of nodes per axis lets the solver use the grid unchanged.
     cells = [2 * round((r[1] - r[0]) / (2 * config.spacing)) for r in ranges]
     east, north, depth = np.meshgrid(
-        *(o + config.spacing * np.arange(n + 1) for o, n in zip(origin, cells)),
+        *(o + config.spacing * np.arange(n + 1) for o, n in zip(origin, cells, strict=True)),
         indexing="ij",
         sparse=True,
     )
 
-    background = config.background
-    profile_depth = np.array(background.depth) - background.datum_elevation
-    vp_profile = np.array(background.vp)
-    vs_profile = np.array(background.vs) if background.vs else vp_profile / background.vp_vs
+    # The profile has two values at the depth of a discontinuity; np.interp
+    # needs increasing depths, so the lower one is moved down by a millimetre.
+    background = cake.load_model(config.background_path)
+    profile_depth = background.profile("z") - config.background_elevation
+    profile_depth[1:][np.diff(profile_depth) == 0.0] += 1e-3
     shape = np.broadcast_shapes(east.shape, north.shape, depth.shape)
-    vp = np.broadcast_to(np.interp(depth, profile_depth, vp_profile), shape).copy()
-    vs = np.broadcast_to(np.interp(depth, profile_depth, vs_profile), shape).copy()
+    vp, vs = (
+        np.broadcast_to(np.interp(depth, profile_depth, background.profile(v)), shape).copy()
+        for v in ("vp", "vs")
+    )
 
     for anomaly in config.anomalies:
         offsets = zip((east, north, depth), anomaly.center, anomaly.sigma, strict=True)
         shape_function = np.exp(-0.5 * sum(((x - c) / s) ** 2 for x, c, s in offsets))
-        vp *= 1.0 + anomaly.dvp / 100.0 * shape_function
-        vs *= 1.0 + anomaly.dvs / 100.0 * shape_function
+        vp *= 1.0 + anomaly.dvp_percent / 100.0 * shape_function
+        vs *= 1.0 + anomaly.dvs_percent / 100.0 * shape_function
 
     return VelocityModel(config.origin_lat, config.origin_lon, origin, config.spacing, vp, vs)

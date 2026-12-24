@@ -1,4 +1,4 @@
-"""Arrival times of all events at all receivers, stored in the JSON format of qseek.
+"""Arrival times of all events at all stations, stored in the JSON format of qseek.
 
 The output mirrors the two files that qseek (https://github.com/pyrocko/qseek)
 writes, with one JSON object per line and event:
@@ -16,18 +16,18 @@ import json
 import logging
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
-from datetime import datetime, timedelta
 from pathlib import Path
 
 import numpy as np
+from pyrocko import model, util
 
-from .config import Output
-from .events import TIME_FORMAT, Event
+from .config import OutputConfig
 from .solver import Grid, Solver
-from .stations import Receiver
 from .velocity import VelocityModel
 
 logger = logging.getLogger(__name__)
+
+TIME_FORMAT = "%Y-%m-%dT%H:%M:%S.6FRAC"
 
 _solvers: list[Solver] = []
 
@@ -42,30 +42,42 @@ def _solve(task: tuple[np.ndarray, np.ndarray]) -> tuple[list[np.ndarray], bool]
     return times, all(solver.clean for solver in _solvers)
 
 
+def station_positions(velocity_model: VelocityModel, stations: list[model.Station]) -> np.ndarray:
+    """East, north and depth below sea level of the sensors, shape (n, 3)."""
+    lat, lon = zip(*(s.effective_latlon for s in stations), strict=True)
+    return velocity_model.local(lat, lon, [s.depth - s.elevation for s in stations])
+
+
+def event_positions(velocity_model: VelocityModel, events: list[model.Event]) -> np.ndarray:
+    """East, north and depth below sea level of the hypocentres, shape (n, 3)."""
+    lat, lon = zip(*(e.effective_latlon for e in events), strict=True)
+    return velocity_model.local(lat, lon, [e.depth for e in events])
+
+
 def compute_traveltimes(
-    model: VelocityModel,
-    receivers: list[Receiver],
-    events: list[Event],
-    workers: int = 1,
+    velocity_model: VelocityModel,
+    stations: list[model.Station],
+    events: list[model.Event],
+    nworkers: int = 1,
 ) -> np.ndarray:
-    """P and S travel times [s] as an array of shape (2, n_events, n_receivers).
+    """P and S travel times [s] as an array of shape (2, n_events, n_stations).
 
     Travel times are reciprocal, so the eikonal equation is solved once per
-    receiver and phase, with the receiver as source, and evaluated at the
+    station and phase, with the station as source, and evaluated at the
     hypocentres. The cost does not depend on the number of events.
     """
-    sources = model.local(*zip(*((r.lat, r.lon, r.depth_below_sea_level) for r in receivers)))
-    targets = model.local(*zip(*((e.lat, e.lon, e.depth) for e in events)))
-    grids = [model.grid("P"), model.grid("S")]
+    sources = station_positions(velocity_model, stations)
+    targets = event_positions(velocity_model, events)
+    grids = [velocity_model.grid("P"), velocity_model.grid("S")]
     tasks = [(source, targets) for source in sources]
 
-    table = np.empty((2, len(events), len(receivers)))
+    table = np.empty((2, len(events), len(stations)))
     clean = True
-    with ProcessPoolExecutor(workers, initializer=_start_worker, initargs=(grids,)) as pool:
+    with ProcessPoolExecutor(nworkers, initializer=_start_worker, initargs=(grids,)) as pool:
         for i, (times, ok) in enumerate(pool.map(_solve, tasks)):
             table[:, :, i] = times
             clean &= ok
-            logger.info("%3d/%d %s", i + 1, len(receivers), receivers[i].code)
+            logger.info("%3d/%d %s", i + 1, len(stations), stations[i].nsl_string())
     if not clean:
         logger.warning(
             "Pyrocko's eikonal solver reported 'unexpected/untested code executed, please "
@@ -76,17 +88,17 @@ def compute_traveltimes(
     return table
 
 
-def _iso(time: datetime) -> str:
-    return time.strftime(TIME_FORMAT)
+def _iso(time: float) -> str:
+    return util.time_to_str(time, format=TIME_FORMAT) + "Z"
 
 
 def write_qseek(
     directory: Path,
-    model: VelocityModel,
-    receivers: list[Receiver],
-    events: list[Event],
+    velocity_model: VelocityModel,
+    stations: list[model.Station],
+    events: list[model.Event],
     traveltimes: np.ndarray,
-    config: Output,
+    config: OutputConfig,
 ) -> None:
     """Write detections.json and detections_receivers.json."""
     directory.mkdir(parents=True, exist_ok=True)
@@ -94,9 +106,9 @@ def write_qseek(
     noise = rng.normal(size=traveltimes.shape) * np.array(
         [config.pick_noise_p, config.pick_noise_s]
     ).reshape(2, 1, 1)
-    positions = model.local(*zip(*((e.lat, e.lon, e.depth) for e in events)))
-    axes = model.axes
-    n_stations = len({r.station_code for r in receivers})
+    positions = event_positions(velocity_model, events)
+    axes = velocity_model.axes
+    n_stations = len({s.nsl()[:2] for s in stations})
 
     with (
         open(directory / "detections.json", "w") as detections,
@@ -112,13 +124,13 @@ def write_qseek(
                 axes[2][-1] - depth,
             )
             detection = {
-                "lat": model.lat,
-                "lon": model.lon,
+                "lat": velocity_model.lat,
+                "lon": velocity_model.lon,
                 "east_shift": east,
                 "north_shift": north,
                 "elevation": 0.0,
                 "depth": depth,
-                "uid": event.uid,
+                "uid": event.name,
                 "time": _iso(event.time),
                 "semblance": 1.0,
                 "n_stations": n_stations,
@@ -135,38 +147,42 @@ def write_qseek(
                 "magnitudes": [],
                 "features": [],
             }
-            entries = []
-            for j, receiver in enumerate(receivers):
+            receivers = []
+            for j, station in enumerate(stations):
                 arrivals = {}
                 for k, phase in enumerate((config.phase_p, config.phase_s)):
-                    modelled = event.time + timedelta(seconds=float(traveltimes[k, i, j]))
-                    observed = modelled + timedelta(seconds=float(noise[k, i, j]))
+                    modelled = event.time + traveltimes[k, i, j]
                     arrivals[phase] = {
                         "phase": phase,
                         "model": {"phase": phase, "time": _iso(modelled), "tracer": ""},
                         "observed": {
                             "phase": phase,
-                            "time": _iso(observed),
+                            "time": _iso(modelled + noise[k, i, j]),
                             "detection_value": 1.0,
                             "provider": "",
                         },
                         "station_delay": "PT0S",
                     }
-                entries.append(
+                lat, lon = station.effective_latlon
+                receivers.append(
                     {
-                        "lat": receiver.lat,
-                        "lon": receiver.lon,
+                        "lat": lat,
+                        "lon": lon,
                         "east_shift": 0.0,
                         "north_shift": 0.0,
-                        "elevation": receiver.elevation,
-                        "depth": receiver.depth,
-                        "network": receiver.network,
-                        "station": receiver.station,
-                        "location": receiver.location,
+                        "elevation": station.elevation,
+                        "depth": station.depth,
+                        "network": station.network,
+                        "station": station.station,
+                        "location": station.location,
                         "phase_arrivals": arrivals,
                     }
                 )
-            record = {"event_uid": event.uid, "receivers": entries, "n_receivers": len(entries)}
+            record = {
+                "event_uid": event.name,
+                "receivers": receivers,
+                "n_receivers": len(receivers),
+            }
             for file, obj in ((detections, detection), (detections_receivers, record)):
                 file.write(json.dumps(obj, separators=(",", ":")) + "\n")
 
@@ -180,9 +196,13 @@ class Results:
     """Reference point of the event coordinates."""
     events: np.ndarray
     """East, north and depth of the events, shape (n_events, 3)."""
-    receivers: list[Receiver]
+    stations: list[model.Station]
     traveltimes: np.ndarray
-    """Modelled arrival time minus origin time, shape (2, n_events, n_receivers); P, then S."""
+    """Modelled arrival time minus origin time, shape (2, n_events, n_stations); P, then S."""
+
+
+def _time(text: str) -> float:
+    return util.str_to_time(text.rstrip("Z"), format="%Y-%m-%dT%H:%M:%S.OPTFRAC")
 
 
 def read_qseek(directory: Path, phase_p: str, phase_s: str) -> Results:
@@ -192,19 +212,27 @@ def read_qseek(directory: Path, phase_p: str, phase_s: str) -> Results:
     with open(directory / "detections_receivers.json") as f:
         records = {r["event_uid"]: r["receivers"] for r in map(json.loads, f)}
 
-    def receiver(entry: dict) -> Receiver:
-        keys = ("network", "station", "location", "lat", "lon", "elevation", "depth")
-        return Receiver(*(entry[key] for key in keys))
-
-    receivers = sorted({receiver(entry) for entries in records.values() for entry in entries})
-    column = {r: j for j, r in enumerate(receivers)}
-    traveltimes = np.full((2, len(detections), len(receivers)), np.nan)
+    keys = ("network", "station", "location", "lat", "lon", "elevation", "depth")
+    stations = {
+        (r["network"], r["station"], r["location"]): model.Station(**{key: r[key] for key in keys})
+        for receivers in records.values()
+        for r in receivers
+    }
+    column = {nsl: j for j, nsl in enumerate(sorted(stations))}
+    traveltimes = np.full((2, len(detections), len(stations)), np.nan)
     for i, detection in enumerate(detections):
-        origin_time = datetime.fromisoformat(detection["time"])
-        for entry in records[detection["uid"]]:
+        origin_time = _time(detection["time"])
+        for r in records[detection["uid"]]:
+            j = column[r["network"], r["station"], r["location"]]
             for k, phase in enumerate((phase_p, phase_s)):
-                arrival = datetime.fromisoformat(entry["phase_arrivals"][phase]["model"]["time"])
-                traveltimes[k, i, column[receiver(entry)]] = (arrival - origin_time).total_seconds()
+                arrival = _time(r["phase_arrivals"][phase]["model"]["time"])
+                traveltimes[k, i, j] = arrival - origin_time
 
     events = np.array([[d["east_shift"], d["north_shift"], d["depth"]] for d in detections])
-    return Results(detections[0]["lat"], detections[0]["lon"], events, receivers, traveltimes)
+    return Results(
+        detections[0]["lat"],
+        detections[0]["lon"],
+        events,
+        [stations[nsl] for nsl in sorted(stations)],
+        traveltimes,
+    )

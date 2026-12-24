@@ -7,10 +7,19 @@ import logging
 import time
 from pathlib import Path
 
-from .arrivals import compute_traveltimes, write_qseek
-from .config import Config
-from .events import generate_events, read_events, write_events
-from .stations import load_receivers
+import numpy as np
+from pyrocko import model, util
+
+from .arrivals import (
+    compute_traveltimes,
+    event_positions,
+    read_qseek,
+    station_positions,
+    write_qseek,
+)
+from .config import Config, load_config
+from .events import generate_events
+from .stations import load_stations
 from .velocity import VelocityModel, build_model
 
 logger = logging.getLogger("eikonal3d")
@@ -21,82 +30,112 @@ def _model_exists(config: Config) -> bool:
 
 
 def make_model(config: Config, force: bool = False) -> None:
-    """Build the 3-D velocity model from the `velocity_model.build` settings."""
+    """Build the 3-D velocity model from the `velocity_model.builder` settings."""
     path = config.velocity_model.path
-    if config.velocity_model.build is None:
-        raise SystemExit("The configuration has no velocity_model.build section.")
+    if config.velocity_model.builder is None:
+        raise SystemExit("The configuration has no velocity_model.builder section.")
     if _model_exists(config) and not force:
         raise SystemExit(f"Velocity model {path} exists already; use --force to overwrite it.")
-    model = build_model(config.velocity_model.build)
-    model.save(path)
+    velocity_model = build_model(config.velocity_model.builder)
+    velocity_model.save(path)
     logger.info(
         "Wrote velocity model %s.{P,S}.mod.{hdr,buf}: %s nodes, %g m spacing",
         path,
-        "x".join(str(n) for n in model.vp.shape),
-        model.spacing,
+        "x".join(map(str, velocity_model.vp.shape)),
+        velocity_model.spacing,
     )
 
 
 def make_events(config: Config, force: bool = False) -> None:
-    """Write a random event catalogue from the `events.generate` settings."""
-    path = config.events.path
-    if config.events.generate is None:
-        raise SystemExit("The configuration has no events.generate section.")
+    """Write a random event catalogue from the `events.generator` settings."""
+    path = Path(config.events.path)
+    if config.events.generator is None:
+        raise SystemExit("The configuration has no events.generator section.")
     if path.exists() and not force:
         raise SystemExit(f"Event catalogue {path} exists already; use --force to overwrite it.")
-    events = generate_events(config.events.generate)
-    write_events(path, events)
+    events = generate_events(config.events.generator)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    model.dump_events(events, str(path))
     logger.info("Wrote %d events to %s", len(events), path)
+
+
+def load_inputs(config: Config) -> tuple[VelocityModel, list[model.Station], list[model.Event]]:
+    """Read the velocity model, the events and the stations inside the model."""
+    velocity_model = VelocityModel.load(config.velocity_model.path)
+    if config.solver.spacing and config.solver.spacing != velocity_model.spacing:
+        velocity_model = velocity_model.resampled(config.solver.spacing)
+    logger.info(
+        "Velocity model: %s nodes, %g m spacing",
+        "x".join(map(str, velocity_model.vp.shape)),
+        velocity_model.spacing,
+    )
+
+    events = model.load_events(config.events.path)
+    if not events:
+        raise SystemExit(f"No events in {config.events.path}.")
+    inside = velocity_model.inside(event_positions(velocity_model, events))
+    if not inside.all():
+        names = [e.name for e, ok in zip(events, inside, strict=True) if not ok]
+        raise SystemExit(f"{len(names)} events are outside the velocity model: {names[:5]} ...")
+
+    station_time = config.stations.time or events[0].time
+    stations = load_stations(
+        config.stations.stationxml_paths, station_time, config.stations.selection_path
+    )
+    inside = velocity_model.inside(station_positions(velocity_model, stations))
+    if not inside.all():
+        names = [s.nsl_string() for s, ok in zip(stations, inside, strict=True) if not ok]
+        logger.warning(
+            "Skipping %d stations outside the velocity model: %s", len(names), ", ".join(names)
+        )
+        stations = [s for s, ok in zip(stations, inside, strict=True) if ok]
+    if not stations:
+        raise SystemExit(
+            f"No station operating on {util.time_to_str(station_time)} is selected and "
+            "inside the velocity model."
+        )
+    return velocity_model, stations, events
 
 
 def run(config: Config) -> None:
     """Compute the arrival times and write them in the format of qseek."""
-    model = VelocityModel.load(config.velocity_model.path)
-    if config.solver.spacing and config.solver.spacing != model.spacing:
-        model = model.resampled(config.solver.spacing)
+    velocity_model, stations, events = load_inputs(config)
     logger.info(
-        "Velocity model: %s nodes, %g m spacing", "x".join(map(str, model.vp.shape)), model.spacing
-    )
-
-    stations = config.stations
-    receivers = load_receivers(stations.stationxml, stations.selection, stations.epoch)
-    positions = model.local(*zip(*((r.lat, r.lon, r.depth_below_sea_level) for r in receivers)))
-    inside = model.inside(positions)
-    if not inside.all():
-        outside = [r.code for r, ok in zip(receivers, inside) if not ok]
-        logger.warning(
-            "Skipping %d receivers outside the velocity model: %s", len(outside), ", ".join(outside)
-        )
-        receivers = [r for r, ok in zip(receivers, inside) if ok]
-    if not receivers:
-        raise SystemExit("No receiver is inside the velocity model.")
-
-    events = read_events(config.events.path)
-    inside = model.inside(model.local(*zip(*((e.lat, e.lon, e.depth) for e in events))))
-    if not inside.all():
-        outside = [e.uid for e, ok in zip(events, inside) if not ok]
-        raise SystemExit(f"{len(outside)} events are outside the velocity model: {outside[:5]} ...")
-
-    logger.info(
-        "Computing P and S travel times of %d events at %d receivers (%d stations)",
+        "Computing P and S travel times of %d events at %d sensors of %d stations",
         len(events),
-        len(receivers),
-        len({r.station_code for r in receivers}),
+        len(stations),
+        len({s.nsl()[:2] for s in stations}),
     )
     start = time.time()
-    traveltimes = compute_traveltimes(model, receivers, events, config.solver.workers)
+    traveltimes = compute_traveltimes(velocity_model, stations, events, config.solver.nworkers)
     logger.info("Done in %.0f s", time.time() - start)
 
-    directory = config.output.directory
-    write_qseek(directory, model, receivers, events, traveltimes, config.output)
-    logger.info("Wrote %s/detections.json and detections_receivers.json", directory)
+    write_qseek(
+        Path(config.output.path), velocity_model, stations, events, traveltimes, config.output
+    )
+    logger.info("Wrote %s/detections.json and detections_receivers.json", config.output.path)
 
 
 def plot(config: Config) -> None:
-    """Plot stations and events, the velocity model and the travel times."""
-    from .plotting import plot_all
+    """Plot stations and events, the velocity model and, if computed, the travel times."""
+    from . import plotting
 
-    for path in plot_all(config):
+    velocity_model, stations, events = load_inputs(config)
+    station_xyz = station_positions(velocity_model, stations)
+    event_xyz = event_positions(velocity_model, events)
+    names = [".".join(s.nsl()[:2]) for s in stations]
+    output = Path(config.output.path)
+    directory = output / "plots"
+
+    point = config.plot.slice_point or event_xyz.mean(axis=0)
+    paths = plotting.plot_geometry(velocity_model, station_xyz, event_xyz, names, directory)
+    paths += plotting.plot_model(velocity_model, station_xyz, event_xyz, np.array(point), directory)
+    if (output / "detections_receivers.json").exists():
+        results = read_qseek(output, config.output.phase_p, config.output.phase_s)
+        paths += plotting.plot_traveltimes(results, directory)
+    else:
+        logger.info("No arrival times in %s yet: `eikonal3d run` computes them.", output)
+    for path in paths:
         logger.info("Wrote %s", path)
 
 
@@ -106,7 +145,7 @@ def run_all(config: Config, force: bool = False) -> None:
         make_model(config, force)
     else:
         logger.info("Using the existing velocity model %s", config.velocity_model.path)
-    if force or not config.events.path.exists():
+    if force or not Path(config.events.path).exists():
         make_events(config, force)
     else:
         logger.info("Using the existing event catalogue %s", config.events.path)
@@ -132,7 +171,7 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)-7s %(message)s")
-    config = Config.load(args.config)
+    config = load_config(args.config)
     if args.command in OVERWRITING:
         COMMANDS[args.command](config, args.force)
     else:
