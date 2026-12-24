@@ -6,8 +6,10 @@ import logging
 from glob import glob
 from pathlib import Path
 
-from pyrocko import model
+from pyrocko import model, util
 from pyrocko.io import stationxml
+
+from .config import InputError
 
 logger = logging.getLogger(__name__)
 
@@ -24,27 +26,37 @@ def load_stations(
     """
     filenames = sorted(name for pattern in patterns for name in glob(pattern))
     if not filenames:
-        raise FileNotFoundError(f"No StationXML file matches {patterns}.")
+        raise InputError(f"No StationXML file matches {', '.join(patterns)}.")
 
     stations: dict[tuple[str, str, str], model.Station] = {}
+    known = set()  # (network, station) of all stations in the files, whenever they operated
     for filename in filenames:
-        for station in stationxml.load_xml(filename=filename).get_pyrocko_stations(time=time):
+        inventory = stationxml.load_xml(filename=filename)
+        known |= {(n.code, s.code) for n in inventory.network_list for s in n.station_list}
+        for station in inventory.get_pyrocko_stations(time=time):
             if station.location == "*":
                 station.location = ""
             stations.setdefault(station.nsl(), station)
 
     if selection_path:
         codes = _read_codes(selection_path)
-        matched = {nsl: codes & {".".join(nsl[:2]), ".".join(nsl)} for nsl in stations}
-        stations = {nsl: station for nsl, station in stations.items() if matched[nsl]}
-        missing = sorted(codes - set().union(*matched.values()))
-        if missing:
-            logger.warning(
-                "No StationXML metadata for %d of %d selected codes: %s",
-                len(missing),
-                len(codes),
-                ", ".join(missing),
-            )
+        matches = {code: util.match_nslcs([code, code + ".*"], list(stations)) for code in codes}
+        stations = {nsl: stations[nsl] for nsls in matches.values() for nsl in nsls}
+        missing = sorted(code for code, nsls in matches.items() if not nsls)
+        idle = [c for c in missing if util.match_nslcs(".".join(c.split(".")[:2]), list(known))]
+        reasons = {
+            f"were not operating on {util.time_to_str(time, format='%Y-%m-%d')}": idle,
+            "have no StationXML metadata": sorted(set(missing) - set(idle)),
+        }
+        for reason, affected in reasons.items():
+            if affected:
+                logger.warning(
+                    "%d of %d selected codes %s: %s",
+                    len(affected),
+                    len(codes),
+                    reason,
+                    ", ".join(affected),
+                )
     return [stations[nsl] for nsl in sorted(stations)]
 
 

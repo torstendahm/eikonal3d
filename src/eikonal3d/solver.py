@@ -4,7 +4,7 @@ The eikonal equation is solved with the fast-marching method (FMM) of Pyrocko
 (`pyrocko.modelling.eikonal`). That solver is first-order accurate: on a 250 m
 grid its travel times are late by up to 2 %, and the error depends on the
 direction of the ray relative to the grid axes. Four measures reduce the
-error by about two orders of magnitude (see README, "Accuracy"):
+error by about two orders of magnitude (see docs/method.md):
 
 1. Richardson extrapolation. Every problem is solved on the grid (spacing h)
    and on a grid with spacing 2h. The FMM error is proportional to the
@@ -28,7 +28,9 @@ The velocity between grid nodes is defined by trilinear interpolation.
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass
+from functools import partial
 
 import numpy as np
 from pyrocko import eikonal_ext
@@ -91,19 +93,15 @@ def restrict(slowness: np.ndarray) -> np.ndarray:
     return slowness[::2, ::2, ::2]
 
 
-def march(speeds: np.ndarray, times: np.ndarray, spacing: float) -> bool:
-    """Fast marching, in place. `times` holds start values >= 0 and -1 elsewhere.
-
-    Returns False if the solver had to fall back to a one-sided update at some
-    node. Pyrocko reports this as an error although the result is complete.
-    """
+def march(speeds: np.ndarray, times: np.ndarray, spacing: float) -> None:
+    """Fast marching, in place. `times` holds start values >= 0 and -1 elsewhere."""
     try:
         eikonal_solver_fmm_cartesian(speeds, times, spacing)
     except eikonal_ext.EikonalExtError as e:
+        # Raised after the solution is complete, if a one-sided update was used at some node.
         if "check results" not in str(e):
             raise
-        return False
-    return True
+        warnings.warn(f"Pyrocko's eikonal solver: {e}", stacklevel=2)
 
 
 def straight_ray_times(velocity: Grid, source: np.ndarray, points: np.ndarray) -> np.ndarray:
@@ -114,62 +112,42 @@ def straight_ray_times(velocity: Grid, source: np.ndarray, points: np.ndarray) -
     return np.linalg.norm(points - source, axis=1) * (SIMPSON @ slowness)
 
 
-class _Box:
-    """Travel-time field of a point source in a box-shaped part of the model."""
+def seed_block(source, origin, spacing: float, shape) -> tuple[np.ndarray, np.ndarray]:
+    """First and last index of the nodes within the seed radius plus a margin of two nodes.
 
-    def __init__(self, velocity, source, origin, shape, spacing, speeds=None, refine=True):
-        self.source = source
-        self.radius = SEED_RADIUS * spacing
-        shape = np.asarray(shape)
-        if speeds is None:
-            nodes = origin + spacing * np.moveaxis(np.indices(shape), 0, -1)
-            slowness = 1.0 / velocity.linear(nodes.reshape(-1, 3)).reshape(shape)
-            speeds = (1.0 / slowness, 1.0 / restrict(slowness))
+    Both are even, so that the block starts and ends on nodes of the 2h grid.
+    """
+    center, reach, last_node = (source - origin) / spacing, SEED_RADIUS + 2, np.array(shape) - 1
+    first = np.clip(np.floor(center - reach).astype(int), 0, last_node)
+    last = np.clip(np.ceil(center + reach).astype(int), 0, last_node)
+    return first - first % 2, last + last % 2
 
-        # Block of nodes within the seed radius plus a margin of two nodes. It
-        # starts and ends on nodes of the coarse grid.
-        reach = self.radius + 2 * spacing
-        first = np.clip(np.floor((source - reach - origin) / spacing).astype(int), 0, shape - 1)
-        last = np.clip(np.ceil((source + reach - origin) / spacing).astype(int), 0, shape - 1)
-        first, last = first - first % 2, last + last % 2
+
+class _Field:
+    """Travel times of a point source on a grid; `near` gives them within the seed radius."""
+
+    def __init__(self, source, origin, spacing, speeds, near):
+        self.source, self.near, self.radius = source, near, SEED_RADIUS * spacing
+        shape = speeds[0].shape
+        first, last = seed_block(source, origin, spacing, shape)
         block = tuple(slice(a, b + 1) for a, b in zip(first, last, strict=True))
         nodes = origin + spacing * np.moveaxis(np.mgrid[block], 0, -1)
 
-        if refine:
-            inner = _Box(
-                velocity,
-                source,
-                origin + spacing * first,
-                (last - first) * REFINEMENT + 1,
-                spacing / REFINEMENT,
-                refine=False,
-            )
-            self.near = inner.times
-            self.clean = inner.clean
-        else:
-            self.near = lambda points: straight_ray_times(velocity, source, points)
-            self.clean = True
-
         # Seed the nodes that the wavefront reaches before it leaves the seed radius.
-        times = self.near(nodes.reshape(-1, 3)).reshape(nodes.shape[:-1])
+        times = near(nodes.reshape(-1, 3)).reshape(nodes.shape[:-1])
         distance = np.linalg.norm(nodes - source, axis=-1)
-        outside = distance > self.radius
-        seeded = times < (times[outside].min() if outside.any() else np.inf)
+        seeded = times < times[distance > self.radius].min(initial=np.inf)
+        start = np.full((2, *shape), -1.0)
+        start[:, *block] = np.where(seeded, [times, distance], -1.0)
 
-        def solve(start, speeds, step):
-            """March from the seeds on the grid with `step` times the node spacing."""
-            field = np.full(shape, -1.0)
-            field[block] = np.where(seeded, start, -1.0)
-            field = field[::step, ::step, ::step].copy()
-            self.clean &= march(speeds, field, step * spacing)
-            return field
-
-        # Mean slowness along the rays: travel time over distance, both from the solver.
-        at_source = 1.0 / velocity.linear(source[None])[0]
+        # Mean slowness along the rays: travel time over distance, both from the solver,
+        # on the grid and on the grid with twice the node spacing.
         self.slowness = []
         for step, speed in enumerate(speeds, start=1):
-            time, path = solve(times, speed, step), solve(distance, np.ones_like(speed), step)
-            slowness = np.divide(time, path, out=np.full(time.shape, at_source), where=path > 0.0)
+            time, path = start[:, ::step, ::step, ::step].copy()
+            march(speed, time, step * spacing)
+            march(np.ones_like(speed), path, step * spacing)
+            slowness = np.divide(time, path, out=np.zeros_like(time), where=path > 0.0)
             self.slowness.append(Grid(origin, step * spacing, slowness))
 
     def times(self, points: np.ndarray) -> np.ndarray:
@@ -186,15 +164,13 @@ class Solver:
     """Travel times between points in a velocity grid (one seismic phase)."""
 
     def __init__(self, velocity: Grid):
-        # The 2h grid shares its first and last nodes with the grid: odd node counts.
-        shape = tuple(n - (n + 1) % 2 for n in velocity.values.shape)
-        if min(shape) < 7:
-            raise ValueError(f"Velocity grid of shape {velocity.values.shape} is too small.")
-        values = np.ascontiguousarray(velocity.values[: shape[0], : shape[1], : shape[2]], float)
+        shape = velocity.values.shape
+        if min(shape) < 7 or any(n % 2 == 0 for n in shape):
+            # The 2h grid has to share its first and last nodes with the grid.
+            raise ValueError(f"Grid shape {shape}: need an odd number of nodes >= 7 per axis.")
+        values = np.ascontiguousarray(velocity.values, float)
         self.velocity = Grid(np.asarray(velocity.origin, float), float(velocity.spacing), values)
         self.speeds = (values, 1.0 / restrict(1.0 / values))
-        self.clean = True
-        """False after a solve in which Pyrocko's solver used its fallback update."""
 
     def traveltimes(self, source: np.ndarray, targets: np.ndarray) -> np.ndarray:
         """Travel times [s] from one source to targets of shape (n, 3).
@@ -203,13 +179,21 @@ class Solver:
         and targets have to be inside the grid.
         """
         grid = self.velocity
-        box = _Box(
-            grid,
-            np.asarray(source, float),
-            grid.origin,
-            grid.values.shape,
-            grid.spacing,
-            speeds=self.speeds,
+        source, targets = np.asarray(source, float), np.asarray(targets, float)
+
+        # Local grid around the source with a finer spacing, started from straight rays.
+        first, last = seed_block(source, grid.origin, grid.spacing, grid.values.shape)
+        origin, spacing = grid.origin + grid.spacing * first, grid.spacing / REFINEMENT
+        shape = (last - first) * REFINEMENT + 1
+        nodes = origin + spacing * np.moveaxis(np.indices(shape), 0, -1)
+        slowness = 1.0 / grid.linear(nodes.reshape(-1, 3)).reshape(shape)
+        local = _Field(
+            source,
+            origin,
+            spacing,
+            (1.0 / slowness, 1.0 / restrict(slowness)),
+            near=partial(straight_ray_times, grid, source),
         )
-        self.clean &= box.clean
-        return box.times(np.asarray(targets, float))
+        return _Field(source, grid.origin, grid.spacing, self.speeds, near=local.times).times(
+            targets
+        )

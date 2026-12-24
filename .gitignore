@@ -10,7 +10,7 @@ __pycache__/
 /output/
 /data/
 
-# local-only material: private example data (symlinks) and the original task notes
+# local-only material, not part of the repository
 /qseek_example_output/
 /readme.txt
 

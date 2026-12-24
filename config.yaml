@@ -3,35 +3,41 @@
 # recorded by stations of the WEBNET, SXNET, CZ and ICDP-Eger networks.
 #
 # Units: metres, m/s, seconds, UTC. Depth is positive downwards, relative to sea
-# level. Relative paths are resolved against the directory of this file.
+# level. Relative paths refer to the directory of this file.
+#
+# This is a Pyrocko guts file: every section, and every anomaly, starts with its
+# type tag (!eikonal3d.<Name>).
 
 stations: !eikonal3d.StationsConfig
   # StationXML files (glob patterns allowed). To use the full ELISE network, add
-  # its StationXML file here and remove `selection_path`.
+  # its StationXML file here and remove `selection_path` (see README).
   stationxml_paths:
   - meta/stationxml/*.xml
-  # Optional list of codes to use (NET.STA or NET.STA.LOC); all stations if omitted.
+  # Optional list of the codes to use, one per line: NET.STA or NET.STA.LOC,
+  # wildcards allowed (X2.*). All stations in the files if omitted.
   selection_path: meta/stations_names_example.txt
   # Optional: use the sensors operating at this time (default: time of the first event).
-  # time: '2025-09-01 00:00:00'
+  # time: 2025-09-01 00:00:00
 
 events: !eikonal3d.EventsConfig
   # Catalogue used by `eikonal3d run`, in Pyrocko's event file format.
   path: data/events.txt
-  # `eikonal3d events` writes a random catalogue to `path`.
+  # `eikonal3d events` writes a random catalogue to `path`. Remove this section
+  # to use a catalogue of your own.
   generator: !eikonal3d.EventGeneratorConfig
     nevents: 200
     center_lat: 50.2331          # station CZ.NKC, Nový Kostel
     center_lon: 12.4479
     half_width: 3000.0           # uniform within +-3 km east and north
     depth_range: [8000.0, 14000.0]
-    time_range: ['2025-09-01 00:00:00', '2025-10-01 00:00:00']
+    time_range: [2025-09-01 00:00:00, 2025-10-01 00:00:00]
     seed: 1
 
 velocity_model: !eikonal3d.VelocityModelConfig
   # NonLinLoc 3-D grid files <path>.P.mod.hdr/.buf and <path>.S.mod.hdr/.buf
   path: models/west_bohemia
-  # `eikonal3d model` builds the grid files from a 1-D model plus Gaussian anomalies.
+  # `eikonal3d model` builds the grid files from a 1-D model plus Gaussian
+  # anomalies. Remove this section to use grid files of your own.
   builder: !eikonal3d.ModelBuilderConfig
     origin_lat: 50.2331          # east = north = 0 at station CZ.NKC
     origin_lon: 12.4479
@@ -69,8 +75,10 @@ velocity_model: !eikonal3d.VelocityModelConfig
 
 solver: !eikonal3d.SolverConfig
   # Node spacing of the eikonal solver; the model is resampled if it differs from
-  # the spacing of the grid files. Halving it reduces the error to about a quarter.
+  # the spacing of the grid files. Half the spacing costs 8 times the time and
+  # memory. Comparing the two runs shows how accurate the arrival times are.
   # spacing: 125.0
+  # Number of stations computed in parallel.
   nworkers: 4
 
 output: !eikonal3d.OutputConfig
@@ -83,3 +91,8 @@ output: !eikonal3d.OutputConfig
   pick_noise_p: 0.0
   pick_noise_s: 0.0
   seed: 1
+
+# Optional: slice the velocity model in the figures through this point
+# [east, north, depth] instead of the centre of the events.
+# plot: !eikonal3d.PlotConfig
+#   slice_point: [-4000.0, -14000.0, 0.0]

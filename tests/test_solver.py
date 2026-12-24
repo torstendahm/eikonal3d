@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 from reference import traveltime_1d
 
-from eikonal3d.solver import Grid, Solver, march
+from eikonal3d.solver import Grid, Solver
 
 SPACING = 250.0
 SHAPE = (97, 97, 65)  # 24 km x 24 km x 16 km
@@ -36,34 +36,8 @@ def errors(solver, exact):
     return np.concatenate([solver.traveltimes(s, points) - exact(s, points) for s in SOURCES])
 
 
-def test_homogeneous():
-    velocity = 6000.0
-    solver = Solver(layered_grid(np.full(SHAPE[2], velocity)))
-    error = errors(solver, lambda s, x: np.linalg.norm(x - s, axis=1) / velocity)
-    assert np.abs(error).max() < 1e-9
-    assert solver.clean
-
-
-def test_constant_gradient():
-    v0, gradient = 4500.0, 0.2
-    solver = Solver(layered_grid(v0 + gradient * DEPTH))
-
-    def exact(source, points):
-        r = np.linalg.norm(points - source, axis=1)
-        v_source, v_points = v0 + gradient * source[2], v0 + gradient * points[:, 2]
-        return np.arccosh(1.0 + (gradient * r) ** 2 / (2.0 * v_source * v_points)) / gradient
-
-    error = errors(solver, exact)
-    assert np.abs(error).max() < 2e-3
-    assert error.std() < 0.5e-3
-    assert solver.clean
-
-
-@pytest.mark.parametrize("vp_vs, tolerance", [(1.0, 2.5e-3), (1.67, 4e-3)])
-def test_steep_near_surface_gradient(vp_vs, tolerance):
-    """Realistic profile: the velocity rises by 1 km/s within 200 m below the stations."""
-    profile = np.interp(DEPTH, PROFILE_DEPTH, PROFILE_VP) / vp_vs
-    solver = Solver(layered_grid(profile))
+def exact_in_layers(profile):
+    """Exact travel times in a model with the velocity `profile` at the depth nodes."""
 
     def exact(source, points):
         offsets = np.hypot(*(points[:, :2] - source[:2]).T)
@@ -74,26 +48,55 @@ def test_steep_near_surface_gradient(vp_vs, tolerance):
             ]
         )
 
+    return exact
+
+
+def test_homogeneous():
+    velocity = 6000.0
+    solver = Solver(layered_grid(np.full(SHAPE[2], velocity)))
+    error = errors(solver, lambda s, x: np.linalg.norm(x - s, axis=1) / velocity)
+    assert np.abs(error).max() < 1e-9
+
+
+def test_oblique_gradient():
+    """The velocity rises in an oblique direction: a model that varies in east, north and depth."""
+    v0, gradient = 4500.0, np.array([0.05, -0.1, 0.2])
+    strength = np.linalg.norm(gradient)
+    nodes = ORIGIN + SPACING * np.moveaxis(np.indices(SHAPE), 0, -1)
+    solver = Solver(Grid(ORIGIN, SPACING, v0 + nodes @ gradient))
+
+    def exact(source, points):
+        r = np.linalg.norm(points - source, axis=1)
+        v_source, v_points = v0 + source @ gradient, v0 + points @ gradient
+        return np.arccosh(1.0 + (strength * r) ** 2 / (2.0 * v_source * v_points)) / strength
+
     error = errors(solver, exact)
+    assert np.abs(error).max() < 2e-3
+    assert error.std() < 0.5e-3
+    assert abs(error.mean()) < 0.5e-3
+
+
+@pytest.mark.parametrize("vp_vs, tolerance", [(1.0, 2.5e-3), (1.67, 4e-3)])
+def test_steep_near_surface_gradient(vp_vs, tolerance):
+    """Realistic profile: the velocity rises by 1 km/s within 200 m below the stations."""
+    profile = np.interp(DEPTH, PROFILE_DEPTH, PROFILE_VP) / vp_vs
+    error = errors(Solver(layered_grid(profile)), exact_in_layers(profile))
     assert np.abs(error).max() < tolerance
     assert error.std() < tolerance / 3
-    assert solver.clean
+    assert abs(error.mean()) < tolerance / 4
 
 
-def test_far_more_accurate_than_plain_fast_marching():
-    velocity = 6000.0
-    points = targets()
-    exact = np.linalg.norm(points - SOURCES[0], axis=1) / velocity
-    grid = layered_grid(np.full(SHAPE[2], velocity))
+def test_layer_of_a_single_node():
+    """A slow layer as thin as the grid allows: no accuracy to speak of, but no bias either.
 
-    times = np.full(SHAPE, -1.0)
-    node = tuple(np.round((SOURCES[0] - ORIGIN) / SPACING).astype(int))
-    times[node] = np.linalg.norm(ORIGIN + SPACING * np.array(node) - SOURCES[0]) / velocity
-    assert march(grid.values, times, SPACING)
-    plain = Grid(ORIGIN, SPACING, times).linear(points) - exact
-    ours = Solver(grid).traveltimes(SOURCES[0], points) - exact
-    assert np.abs(plain).max() > 0.02
-    assert np.abs(ours).max() < 1e-9
+    The grid with twice the node spacing sees the layer only because its slowness
+    is an average over the neighbouring nodes; without it, the mean error is 15 ms.
+    """
+    profile = np.interp(DEPTH, PROFILE_DEPTH, PROFILE_VP)
+    profile[13] *= 0.8
+    error = errors(Solver(layered_grid(profile)), exact_in_layers(profile))
+    assert np.abs(error).max() < 15e-3
+    assert abs(error.mean()) < 3e-3
 
 
 def test_reciprocity_in_3d_model():
@@ -136,8 +139,7 @@ def test_source_at_model_corner():
     assert times == pytest.approx(np.linalg.norm(points - source, axis=1) / velocity, abs=1e-9)
 
 
-def test_even_node_counts_are_trimmed():
-    grid = Grid(ORIGIN, SPACING, np.full((40, 41, 30), 5000.0))
-    assert Solver(grid).velocity.values.shape == (39, 41, 29)
-    with pytest.raises(ValueError, match="too small"):
-        Solver(Grid(ORIGIN, SPACING, np.full((6, 41, 30), 5000.0)))
+def test_rejects_unsuitable_grids():
+    for shape in ((40, 41, 31), (5, 41, 31)):
+        with pytest.raises(ValueError, match="odd number of nodes"):
+            Solver(Grid(ORIGIN, SPACING, np.full(shape, 5000.0)))

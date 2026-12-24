@@ -39,20 +39,30 @@ everything (`output/plots/*.png`).
 | `eikonal3d events CONFIG` | Draw a random catalogue from the `events.generator` section. |
 | `eikonal3d run CONFIG` | Compute the arrival times and write the qseek-style files. |
 | `eikonal3d plot CONFIG` | Plot stations and events, the model and, if computed, the travel times. |
-| `eikonal3d all CONFIG` | All of the above; existing model and catalogue files are kept. |
+| `eikonal3d all CONFIG` | All of the above. |
 
-`model` and `events` refuse to overwrite existing files unless `--force` is
-given. `run` only reads the model and the catalogue, so both can come from
-elsewhere. `plot` can be used before `run` to inspect the model and the
-geometry.
+The model and the catalogue are generated again only when their settings in the
+configuration have changed; a copy of the settings is kept next to the files
+(`*.settings.yaml`). `run` and `plot` stop if the files do not belong to the
+settings, and `plot` leaves out the travel-time figures if the arrival times
+are older than the model or the catalogue. To use a model or a catalogue of
+your own, remove the `builder` or `generator` section; such files are never
+overwritten unless you pass `--force`.
+
+Limitations in short (details in [docs/method.md](docs/method.md)): first
+arrivals only; smooth models (a warning is printed for sharp velocity
+contrasts); flat earth, no topography; errors of a few tenths of a millisecond
+for the example, a few milliseconds in less favourable 3-D geometries, and up
+to 2 % for paths that run along the near-surface layers.
 
 ## Input
 
 Everything is set in one YAML file; [`config.yaml`](config.yaml) is the
 commented example. Lengths are in metres, velocities in m/s, times in UTC.
-Depth is positive downwards and relative to sea level. Relative paths are
-resolved against the directory of the configuration file. The file is read
-with Pyrocko's `guts`, which is why every section carries a `!eikonal3d.…` tag.
+Depth is positive downwards and relative to sea level. Relative paths refer to
+the directory of the configuration file. The file is read with Pyrocko's
+`guts`, which is why every section, and every anomaly, starts with a type tag
+such as `!eikonal3d.SolverConfig`.
 
 ### Stations
 
@@ -61,27 +71,45 @@ glob patterns allowed). `meta/stationxml/` holds the metadata of the WB, SX, CZ
 and 6A networks, downloaded from the FDSN web services of GEOFON and BGR.
 
 * `stations.selection_path` is an optional text file with one code per line,
-  `NET.STA` or `NET.STA.LOC`. Without it all stations are used.
-  `meta/stations_names_example.txt` is the example list.
+  `NET.STA` or `NET.STA.LOC`; wildcards are allowed (`X2.*`). Without it all
+  stations in the files are used. `meta/stations_names_example.txt` is the
+  example list.
 * Only sensors operating at `stations.time` are used (default: origin time of
   the first event).
 * With channel-level StationXML every location code is a sensor of its own,
   with its own depth. The borehole chain `6A.LWS00` therefore yields 12
-  sensors; select `6A.LWS00.00` to use only one of them. StationXML without
-  channels yields one sensor per station at the surface.
+  sensors, which differ only in their location code; select `6A.LWS00.00` to
+  use one of them. StationXML without channels yields one sensor per station
+  at the surface.
+* A sensor is placed `depth` below `elevation`, as in Pyrocko and qseek. Some
+  StationXML files give the elevation of the sensor itself instead of that of
+  the surface (in the example `SX.TANN`: 836 m with a depth of 34 m, the
+  station being at 870 m); such a sensor ends up too deep by its depth. The
+  output files list the elevation and depth that were used.
 * Stations outside the velocity model are skipped with a warning, and so are
-  selected codes without metadata. Three codes of the example list (`GX.STC00`,
-  `GX.TIS00`, `SX.MOBS7`) are not served under these codes by the FDSN web
-  services; put their StationXML into `meta/stationxml/` if you have it.
+  selected codes without metadata or not operating at that time. Three codes
+  of the example list (`GX.STC00`, `GX.TIS00`, `SX.MOBS7`) are not served
+  under these codes by the FDSN web services; put their StationXML into
+  `meta/stationxml/` if you have it.
 
-To use the full temporary ELISE network (FDSN code X2), download its metadata,
-remove `selection_path` from the configuration and set `stations.time` to a
-date at which the network was running:
+To use the temporary ELISE network (FDSN code X2), download its metadata into
+a directory of its own, and in a copy of `config.yaml` point
+`stations.stationxml_paths` to it, remove `selection_path`, set
+`stations.time` to a date at which the network was running (for example
+`2025-09-15 00:00:00`) and choose another `output.path`:
 
 ```sh
-curl -o meta/stationxml/X2.xml \
+mkdir -p meta/x2
+curl -o meta/x2/X2.xml \
   "https://geofon.gfz.de/fdsnws/station/1/query?network=X2&level=channel&format=xml"
 ```
+
+About 180 of the 208 stations that were running in September 2025 are inside
+the example model (±32 km around Nový Kostel); the others, up to 52 km away,
+are skipped with a warning unless `east_range` and `north_range` of the model
+builder are widened. Computing time and memory grow with the number of sensors
+and the number of nodes: expect about 10 minutes for the 180 stations in the
+example model with 4 workers.
 
 ### Events
 
@@ -98,6 +126,9 @@ depth = 13682.9
 --------------------------------------------
 ```
 
+Every event needs a name of its own, which becomes its `uid` in the output
+(qseek itself uses UUIDs), and a depth.
+
 `eikonal3d events` writes such a file with events distributed uniformly in a
 box (`events.generator`: centre, half width, depth range, time range, seed).
 
@@ -112,18 +143,25 @@ and `Vel2Grid3D` produce it from layered models and from tomography results
 imports it as well (not tested here). Requirements:
 
 * grid types `VELOCITY` (km/s), `VELOCITY_METERS`, `SLOWNESS` or `SLOW_LEN`,
+  with finite, positive values; they are taken as the velocities at the nodes,
 * the same node spacing in x, y and z, no rotation,
 * a `TRANSFORM` line with `LatOrig` and `LongOrig`. x is east, y is north and z
   is depth below sea level, relative to that origin. Stations and events are
   projected with `pyrocko.orthodrome`, as in qseek; this differs from
   NonLinLoc's `SIMPLE` transform by about 0.1 % of the distance from the
   origin. For other transforms a warning is printed.
+* The solver needs an odd number of nodes along each axis; the last plane of
+  nodes is ignored where the number is even.
 
 If you do not have a model, `eikonal3d model` builds one in a simple way
 (`velocity_model.builder`): a 1-D background model in the `nd` format of
 `pyrocko.cake` (depth [km], Vp, Vs [km/s], density per line; two lines with
 the same depth make a discontinuity) plus any number of Gaussian anomalies,
 each with a centre, standard deviations and a change of Vp and Vs in percent.
+The ranges of the box are rounded to an even number of cells. Each node gets
+the mean slowness of the 1-D model within one node spacing, so that thin
+layers keep their travel time; a discontinuity becomes a transition over two
+node spacings.
 
 The background model of the example, `meta/west_bohemia.nd`, is the 1-D model
 of the West Bohemia swarm region of Málek et al. (2005) as tabulated by
@@ -136,7 +174,9 @@ south.
 The model has to contain stations and events and should leave room around
 them: a first arrival that would travel outside the box is not found. The top
 of the grid has to be above the highest station. There is no topography; the
-grid simply continues above the surface.
+grid simply continues above the surface. The solver is made for smooth models:
+`run` prints the largest velocity difference between neighbouring nodes and
+warns above 25 % (see [docs/method.md](docs/method.md)).
 
 ## Output
 
@@ -166,10 +206,13 @@ list of `receivers` (network, station, location, coordinates) and their
 
 * `model.time` is the computed arrival time. `observed.time` is the same time
   plus, if `output.pick_noise_p` / `pick_noise_s` are set, Gaussian noise of
-  that standard deviation; use it to mimic picking errors.
+  that standard deviation; use it to mimic picking errors. Every arrival has
+  an observation; missing picks are not simulated.
 * The phase names are configurable (`output.phase_p`, `output.phase_s`). The
   defaults `cake:P` and `cake:S` are the names in catalogues that qseek
   computed with its 1-D ray tracer.
+* Sensors of a borehole chain share network and station code. Identify a
+  receiver by network, station and location.
 * Fields that only exist for real detections are placeholders: `semblance` and
   `detection_value` are 1, uncertainties and station delays 0, `magnitudes`
   and `features` empty.
@@ -179,17 +222,25 @@ In Python:
 ```python
 from pathlib import Path
 from eikonal3d.arrivals import read_qseek
+from eikonal3d.velocity import VelocityModel
 
 results = read_qseek(Path("output"), "cake:P", "cake:S")
-tp, ts = results.traveltimes          # seconds, shape (n_events, n_sensors)
+tp, ts = results.traveltimes  # modelled, seconds, shape (n_events, n_sensors)
+tp_noisy, ts_noisy = results.observed  # with pick noise
 print(results.stations[0].nsl(), tp[:, 0])
+
+# The true velocities at the hypocentres, to compare an estimate of Vp/Vs with
+model = VelocityModel.load("models/west_bohemia")
+vp, vs = (model.grid(phase).linear(results.events) for phase in "PS")
+print((vp / vs).min(), (vp / vs).max())
 ```
 
 ## Figures
 
 `eikonal3d plot` writes eight figures to `output/plots/`; `docs/figures/` has
-those of the example. Blue stands for P, orange for S and green for their
-ratio in all of them.
+those of the example. Quantities of P waves are blue, those of S waves orange
+and ratios of the two green; deviations of the model are red where it is slow
+and blue where it is fast.
 
 | File | Content |
 |---|---|
@@ -202,7 +253,12 @@ ratio in all of them.
 | `traveltimes_direction.png` | Mean velocity along the path and S/P ratio by azimuth and distance. |
 
 The model is sliced through the centre of the events, or through
-`plot.slice_point` (east, north, depth).
+`plot.slice_point` (east, north, depth). The travel-time figures show the
+`observed` times, that is with pick noise if there is any. The slope of the
+Wadati diagram gives a Vp/Vs that is an average along all ray paths (1.680 in
+the example), not the value at the sources (up to 1.76). In a dense network,
+station codes are written only where there is room, and
+`traveltimes_stations.png` grows by one row per sensor.
 
 ![S velocity](docs/figures/model_vs.png)
 
@@ -213,86 +269,38 @@ The model is sliced through the centre of the events, or through
 ## Method and accuracy
 
 Travel times are reciprocal, so the eikonal equation is solved once per sensor
-and phase, with the sensor as source, and the solution is read at the
-hypocentres. The cost is independent of the number of events: about 8 s per
-sensor for P and S on the example grid (257 × 257 × 89 nodes at 250 m; one CPU
-core, 0.6 GB of memory per process), divided by `solver.nworkers`.
+with Pyrocko's fast-marching solver and read at the hypocentres; the cost does
+not depend on the number of events. Used directly, the first-order solver is
+about 90 ms late on a 250 m grid. `eikonal3d` reduces this error by two orders
+of magnitude with Richardson extrapolation, a refined grid around the source
+and a factored form of the travel time.
 
-Pyrocko's solver is a first-order fast-marching method. Used directly on the
-250 m grid, its travel times are late by about 90 ms (P) at the distances of
-the example, and the error depends on the direction of the ray relative to the
-grid. `eikonal3d` therefore wraps the solver (see `src/eikonal3d/solver.py`):
+| | Pyrocko FMM, 250 m | eikonal3d, 250 m |
+|---|---|---|
+| P, sources at 8–14 km depth, 1-D model | 91 ± 25 ms | −0.2 ± 0.3 ms, at most 1.7 ms |
+| S, same | 152 ± 42 ms | −0.3 ± 0.5 ms, at most 2.9 ms |
+| P and S in the 3-D example, against ray bending | | −0.1 ± 0.3 and −0.3 ± 0.7 ms, at most 1.0 and 2.1 ms |
 
-1. *Richardson extrapolation* of solutions for grid spacing h and 2h, which
-   removes the error that is proportional to h.
-2. *Seeding*: travel times within 8 nodes of the source are not computed on
-   the grid but given to the solver as start values.
-3. *Refinement*: these start values come from the same procedure on a local
-   grid with spacing h/4, which in turn starts from straight rays.
-4. *Factoring*: the solver also marches the distance from the source. Travel
-   time divided by this numerical distance is the mean slowness along the ray,
-   in which errors common to both cancel. In a homogeneous model the result is
-   exact.
-
-Errors against exact ray-theoretical travel times in the 1-D West Bohemia
-model (three sources near the surface, receivers within ±15 km at the given
-depth below sea level; mean ± standard deviation, and largest error):
-
-| Receiver depth | Pyrocko FMM, 250 m | eikonal3d, 250 m | eikonal3d, 125 m |
-|---|---|---|---|
-| P, 8–14 km | 91 ± 25 ms, 133 ms | −0.2 ± 0.3 ms, 1.7 ms | −0.2 ± 0.2 ms, 1.4 ms |
-| P, 4–8 km | 96 ± 20 ms, 140 ms | −0.4 ± 0.5 ms, 2.1 ms | −0.4 ± 0.3 ms, 1.5 ms |
-| P, 0.5–4 km | 90 ± 19 ms, 140 ms | −0.8 ± 0.7 ms, 3.0 ms | −0.7 ± 0.5 ms, 2.7 ms |
-| P, above 0.5 km | 85 ± 21 ms, 133 ms | −5.9 ± 4.6 ms, 17 ms | −2.4 ± 1.6 ms, 7.1 ms |
-| S, 8–14 km | 152 ± 42 ms, 222 ms | −0.3 ± 0.5 ms, 2.9 ms | −0.3 ± 0.3 ms, 1.8 ms |
-| S, 4–8 km | 161 ± 33 ms, 233 ms | −0.6 ± 0.8 ms, 3.5 ms | −0.6 ± 0.5 ms, 2.7 ms |
-| S, 0.5–4 km | 150 ± 32 ms, 234 ms | −1.3 ± 1.2 ms, 4.9 ms | −1.2 ± 0.9 ms, 3.7 ms |
-| S, above 0.5 km | 142 ± 36 ms, 222 ms | −9.8 ± 7.7 ms, 29 ms | −3.9 ± 2.9 ms, 12 ms |
-
-For earthquakes at depth the errors are thus a few tenths of a millisecond
-(standard deviation 0.3 ms for P and 0.5 ms for S, at most 2 to 3 ms), about
-0.01 % of the travel time. In the 3-D example model, halving the grid spacing
-changes the arrival times by 0.3 ms (P) and 0.5 ms (S) in standard deviation
-and by at most 1.1 and 2.5 ms.
-
-Solving from the sensor is not only cheaper but also more accurate than
-solving from the hypocentre, because the local refinement then sits where the
-model is roughest. With the source at the hypocentre, the times at the sensors
-of the borehole chain, which lie inside the steep near-surface gradient, are
-off by up to 6 ms; with the source at the sensor the error stays below 0.6 ms.
-
-The rows "above 0.5 km" show the limit of the method. The 1-D model rises
-from 4.3 to 5.3 km/s within 200 m, which a 250 m grid cannot resolve, and rays
-that run along this zone, between a station and a point less than about 1 km
-below it, are up to 2 % early. If such paths matter, reduce `solver.spacing`
-(the model is interpolated to it; time and memory grow by a factor of 8 when
-the spacing is halved) or use a smoother model.
-
-Further limitations:
-
-* First arrivals only. At larger distances the first arrival can be a wave
-  that dives into faster layers and is weak in real data.
-* Flat earth: the model is Cartesian, like NonLinLoc grids. A spherical earth
-  with the same velocity-depth function (`pyrocko.cake`) is faster by about
-  1 ms at 10 km, 2 to 3 ms at 20 km and 5 to 6 ms at 30 km epicentral distance
-  for P waves from 8–14 km depth. Keep this in mind when comparing with
-  travel times of a spherical ray tracer.
-* Pyrocko's solver occasionally reports `unexpected/untested code executed`
-  where a model is very rough. `eikonal3d` passes this on as a warning; compare
-  with a run at a smaller spacing in that case.
+These numbers hold for the geometry of the example. Rays through strong
+anomalies to distant receivers, paths along the thin near-surface layers and
+models with sharp contrasts are less accurate.
+[docs/method.md](docs/method.md) has the method, the full table, the checks
+in 3-D and the limitations. To judge the accuracy for your own model, run once
+with half the node spacing (`solver.spacing`) and compare.
 
 ## Development
 
 ```sh
-uv run pytest          # 26 tests, about 20 s
+uv run pytest          # about 30 s
 uv run ruff check
 uv run ruff format
 ```
 
-`tests/test_solver.py` checks the solver against exact solutions: homogeneous
-and constant-gradient models, and a layered model for which
-`tests/reference.py` traces rays analytically. The other tests cover the model
-files, the station selection, the output format and the command line.
+`tests/test_solver.py` checks the solver against exact solutions: a
+homogeneous model, a model with an oblique velocity gradient, and layered
+models for which `tests/reference.py` traces rays analytically. The other
+tests cover the model files and the model builder, the station selection, the
+output format and the command line.
 
 ## References
 

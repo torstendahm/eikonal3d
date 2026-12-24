@@ -14,44 +14,21 @@ from __future__ import annotations
 
 import json
 import logging
-from concurrent.futures import ProcessPoolExecutor
+import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 from pyrocko import model, util
 
-from .config import OutputConfig
-from .solver import Grid, Solver
+from .config import InputError, OutputConfig
+from .solver import Solver
 from .velocity import VelocityModel
 
 logger = logging.getLogger(__name__)
 
 TIME_FORMAT = "%Y-%m-%dT%H:%M:%S.6FRAC"
-
-_solvers: list[Solver] = []
-
-
-def _start_worker(grids: list[Grid]) -> None:
-    _solvers[:] = [Solver(grid) for grid in grids]
-
-
-def _solve(task: tuple[np.ndarray, np.ndarray]) -> tuple[list[np.ndarray], bool]:
-    source, targets = task
-    times = [solver.traveltimes(source, targets) for solver in _solvers]
-    return times, all(solver.clean for solver in _solvers)
-
-
-def station_positions(velocity_model: VelocityModel, stations: list[model.Station]) -> np.ndarray:
-    """East, north and depth below sea level of the sensors, shape (n, 3)."""
-    lat, lon = zip(*(s.effective_latlon for s in stations), strict=True)
-    return velocity_model.local(lat, lon, [s.depth - s.elevation for s in stations])
-
-
-def event_positions(velocity_model: VelocityModel, events: list[model.Event]) -> np.ndarray:
-    """East, north and depth below sea level of the hypocentres, shape (n, 3)."""
-    lat, lon = zip(*(e.effective_latlon for e in events), strict=True)
-    return velocity_model.local(lat, lon, [e.depth for e in events])
 
 
 def compute_traveltimes(
@@ -64,27 +41,30 @@ def compute_traveltimes(
 
     Travel times are reciprocal, so the eikonal equation is solved once per
     station and phase, with the station as source, and evaluated at the
-    hypocentres. The cost does not depend on the number of events.
+    hypocentres. The cost does not depend on the number of events. `nworkers`
+    stations are computed at the same time, in threads: Pyrocko's solver
+    releases Python's interpreter lock.
     """
-    sources = station_positions(velocity_model, stations)
-    targets = event_positions(velocity_model, events)
-    grids = [velocity_model.grid("P"), velocity_model.grid("S")]
-    tasks = [(source, targets) for source in sources]
+    sources = velocity_model.positions(stations)
+    targets = velocity_model.positions(events)
+    solvers = [Solver(velocity_model.grid(phase)) for phase in "PS"]
+
+    def solve(source: np.ndarray) -> list[np.ndarray]:
+        return [solver.traveltimes(source, targets) for solver in solvers]
 
     table = np.empty((2, len(events), len(stations)))
-    clean = True
-    with ProcessPoolExecutor(nworkers, initializer=_start_worker, initargs=(grids,)) as pool:
-        for i, (times, ok) in enumerate(pool.map(_solve, tasks)):
+    start = time.time()
+    with ThreadPoolExecutor(nworkers) as pool:
+        for i, times in enumerate(pool.map(solve, sources)):
             table[:, :, i] = times
-            clean &= ok
-            logger.info("%3d/%d %s", i + 1, len(stations), stations[i].nsl_string())
-    if not clean:
-        logger.warning(
-            "Pyrocko's eikonal solver reported 'unexpected/untested code executed, please "
-            "check results': it used a simplified update at some nodes. This points to "
-            "velocity contrasts that are too sharp for the grid spacing. Compare with a "
-            "run at a smaller solver spacing."
-        )
+            remaining = (time.time() - start) / (i + 1) * (len(stations) - i - 1)
+            logger.info(
+                "%3d/%d %-12s about %d:%02d min left",
+                i + 1,
+                len(stations),
+                stations[i].nsl_string().rstrip("."),
+                *divmod(round(remaining), 60),
+            )
     return table
 
 
@@ -106,9 +86,8 @@ def write_qseek(
     noise = rng.normal(size=traveltimes.shape) * np.array(
         [config.pick_noise_p, config.pick_noise_s]
     ).reshape(2, 1, 1)
-    positions = event_positions(velocity_model, events)
+    positions = velocity_model.positions(events)
     axes = velocity_model.axes
-    n_stations = len({s.nsl()[:2] for s in stations})
 
     with (
         open(directory / "detections.json", "w") as detections,
@@ -116,6 +95,7 @@ def write_qseek(
     ):
         for i, event in enumerate(events):
             east, north, depth = (float(x) for x in positions[i])
+            # As in qseek, the surface is not a border.
             border = min(
                 east - axes[0][0],
                 axes[0][-1] - east,
@@ -133,7 +113,7 @@ def write_qseek(
                 "uid": event.name,
                 "time": _iso(event.time),
                 "semblance": 1.0,
-                "n_stations": n_stations,
+                "n_stations": len(stations),
                 "distance_border": border,
                 "in_bounds": True,
                 "uncertainty": {
@@ -199,6 +179,9 @@ class Results:
     stations: list[model.Station]
     traveltimes: np.ndarray
     """Modelled arrival time minus origin time, shape (2, n_events, n_stations); P, then S."""
+    observed: np.ndarray
+    """The same for the "observed" arrival times, which include the pick noise.
+    NaN where an arrival has no observation."""
 
 
 def _time(text: str) -> float:
@@ -211,6 +194,8 @@ def read_qseek(directory: Path, phase_p: str, phase_s: str) -> Results:
         detections = [json.loads(line) for line in f]
     with open(directory / "detections_receivers.json") as f:
         records = {r["event_uid"]: r["receivers"] for r in map(json.loads, f)}
+    if len(records) != len(detections):
+        raise InputError(f"{directory}: the events do not have unique identifiers (uid).")
 
     keys = ("network", "station", "location", "lat", "lon", "elevation", "depth")
     stations = {
@@ -220,13 +205,23 @@ def read_qseek(directory: Path, phase_p: str, phase_s: str) -> Results:
     }
     column = {nsl: j for j, nsl in enumerate(sorted(stations))}
     traveltimes = np.full((2, len(detections), len(stations)), np.nan)
+    observed = traveltimes.copy()
     for i, detection in enumerate(detections):
         origin_time = _time(detection["time"])
         for r in records[detection["uid"]]:
             j = column[r["network"], r["station"], r["location"]]
             for k, phase in enumerate((phase_p, phase_s)):
-                arrival = _time(r["phase_arrivals"][phase]["model"]["time"])
-                traveltimes[k, i, j] = arrival - origin_time
+                arrival = r["phase_arrivals"].get(phase)
+                if arrival:
+                    traveltimes[k, i, j] = _time(arrival["model"]["time"]) - origin_time
+                if arrival and arrival["observed"]:
+                    observed[k, i, j] = _time(arrival["observed"]["time"]) - origin_time
+    if np.isnan(traveltimes).all(axis=(1, 2)).any():
+        present = {phase for rs in records.values() for r in rs for phase in r["phase_arrivals"]}
+        raise InputError(
+            f"{directory}: no arrivals of phase {phase_p} or {phase_s}; "
+            f"the files hold {', '.join(sorted(present))} (see output.phase_p and phase_s)."
+        )
 
     events = np.array([[d["east_shift"], d["north_shift"], d["depth"]] for d in detections])
     return Results(
@@ -235,4 +230,5 @@ def read_qseek(directory: Path, phase_p: str, phase_s: str) -> Results:
         events,
         [stations[nsl] for nsl in sorted(stations)],
         traveltimes,
+        observed,
     )

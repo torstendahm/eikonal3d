@@ -6,14 +6,8 @@ import numpy as np
 import pytest
 from pyrocko import model, orthodrome, util
 
-from eikonal3d.arrivals import (
-    compute_traveltimes,
-    event_positions,
-    read_qseek,
-    station_positions,
-    write_qseek,
-)
-from eikonal3d.config import OutputConfig
+from eikonal3d.arrivals import compute_traveltimes, read_qseek, write_qseek
+from eikonal3d.config import InputError, OutputConfig
 from eikonal3d.velocity import VelocityModel
 
 LAT, LON = 50.2, 12.4
@@ -73,8 +67,8 @@ def setup():
 
 def test_traveltimes_in_homogeneous_model(setup):
     velocity_model, stations, events, traveltimes = setup
-    sensors = station_positions(velocity_model, stations)
-    hypocentres = event_positions(velocity_model, events)
+    sensors = velocity_model.positions(stations)
+    hypocentres = velocity_model.positions(events)
     # Sensor depth is counted from the surface, positions from sea level.
     assert sensors[1, 2] == pytest.approx(-150.0)
     distance = np.linalg.norm(hypocentres[:, None] - sensors[None], axis=2)
@@ -103,6 +97,7 @@ def test_qseek_files(setup, tmp_path):
         (-1500.0, 2000.0), abs=10.0
     )
     assert detections[1]["depth"] == 6200.0
+    assert detections[1]["n_stations"] == receivers[1]["n_receivers"] == 2
 
     receiver = receivers[1]["receivers"][1]
     assert set(receiver) == RECEIVER_KEYS
@@ -115,27 +110,27 @@ def test_qseek_files(setup, tmp_path):
 
     results = read_qseek(tmp_path, "cake:P", "cake:S")
     assert results.traveltimes == pytest.approx(traveltimes, abs=2e-6)
+    assert np.array_equal(results.observed, results.traveltimes)
     assert [s.nsl() for s in results.stations] == [s.nsl() for s in stations]
-    assert results.events == pytest.approx(event_positions(velocity_model, events))
+    assert results.events == pytest.approx(velocity_model.positions(events))
+
+    with pytest.raises(InputError, match="no arrivals of phase P or cake:S.*hold cake:P, cake:S"):
+        read_qseek(tmp_path, "P", "cake:S")
+    lines = (tmp_path / "detections_receivers.json").read_text().splitlines()
+    (tmp_path / "detections_receivers.json").write_text(lines[0] + "\n" + lines[0] + "\n")
+    with pytest.raises(InputError, match="unique"):
+        read_qseek(tmp_path, "cake:P", "cake:S")
 
 
-def test_pick_noise_only_changes_the_observed_times(setup, tmp_path):
+@pytest.mark.parametrize("noisy", [0, 1])
+def test_pick_noise_only_changes_the_observed_times(setup, tmp_path, noisy):
     velocity_model, stations, events, traveltimes = setup
-    config = OutputConfig(pick_noise_p=0.01, pick_noise_s=0.03, seed=5)
+    sigma = [0.0, 0.0]
+    sigma[noisy] = 0.02
+    config = OutputConfig(pick_noise_p=sigma[0], pick_noise_s=sigma[1], seed=5)
     write_qseek(tmp_path, velocity_model, stations, events, traveltimes, config)
-    assert read_qseek(tmp_path, "cake:P", "cake:S").traveltimes == pytest.approx(
-        traveltimes, abs=2e-6
-    )
-
-    def time(arrival, kind):
-        return util.str_to_time(arrival[kind]["time"][:-1], format="%Y-%m-%dT%H:%M:%S.OPTFRAC")
-
-    arrivals = [
-        receiver["phase_arrivals"]
-        for line in open(tmp_path / "detections_receivers.json")
-        for receiver in json.loads(line)["receivers"]
-    ]
-    noise_p = [time(a["cake:P"], "observed") - time(a["cake:P"], "model") for a in arrivals]
-    noise_s = [time(a["cake:S"], "observed") - time(a["cake:S"], "model") for a in arrivals]
-    assert 0.001 < np.abs(noise_p).max() < 0.05
-    assert 0.003 < np.abs(noise_s).max() < 0.15
+    results = read_qseek(tmp_path, "cake:P", "cake:S")
+    assert results.traveltimes == pytest.approx(traveltimes, abs=2e-6)
+    noise = results.observed - results.traveltimes
+    assert 0.002 < np.abs(noise[noisy]).max() < 0.1
+    assert np.all(noise[1 - noisy] == 0.0)

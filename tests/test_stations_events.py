@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 from pyrocko import model, orthodrome, util
 
-from eikonal3d.config import EventGeneratorConfig
+from eikonal3d.config import EventGeneratorConfig, InputError
 from eikonal3d.events import generate_events
 from eikonal3d.stations import load_stations
 
@@ -55,7 +55,7 @@ def test_selection_by_sensor_and_missing_files(tmp_path):
     selection.write_text("# comment\nCZ.NKC\n6A.LWS00.00  # one sensor of the chain\n")
     stations = load_stations([str(META / "stationxml" / "*.xml")], TIME, str(selection))
     assert sorted(s.nsl() for s in stations) == [("6A", "LWS00", "00"), ("CZ", "NKC", "")]
-    with pytest.raises(FileNotFoundError):
+    with pytest.raises(InputError, match="No StationXML file"):
         load_stations([str(tmp_path / "*.xml")], TIME)
 
 
@@ -66,6 +66,18 @@ def test_stationxml_without_channels(tmp_path):
     assert [s.nsl() for s in stations] == [("XX", "NEW", "")]
     assert (stations[0].elevation, stations[0].depth) == (500.0, 0.0)
     assert len(load_stations([str(path)], util.str_to_time("2020-06-01 00:00:00"))) == 2
+
+
+def test_selection_with_wildcards_and_codes_without_station(tmp_path, caplog):
+    path = tmp_path / "stations.xml"
+    path.write_text(STATION_LEVEL_XML)
+    selection = tmp_path / "selection.txt"
+    selection.write_text("XX.N*\nXX.OLD\nXX.NONE\n")
+    with caplog.at_level(logging.WARNING):
+        stations = load_stations([str(path)], TIME, str(selection))
+    assert [s.nsl() for s in stations] == [("XX", "NEW", "")]
+    assert "1 of 3 selected codes were not operating on 2025-09-01: XX.OLD" in caplog.text
+    assert "1 of 3 selected codes have no StationXML metadata: XX.NONE" in caplog.text
 
 
 def test_random_events(tmp_path):

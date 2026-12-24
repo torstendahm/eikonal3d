@@ -1,7 +1,8 @@
 """Figures of the stations and events, the velocity model and the travel times.
 
-Colours have a fixed meaning in all figures: blue for P waves, orange for S
-waves and green for the ratio of the two; stations and events are black.
+Colours have a fixed meaning: quantities of P waves are blue, those of S waves
+orange and ratios of the two green; stations and events are black. Deviations
+from a reference are red where the model is slow and blue where it is fast.
 """
 
 from __future__ import annotations
@@ -13,12 +14,12 @@ import numpy as np
 from matplotlib.cm import ScalarMappable
 from matplotlib.colors import LinearSegmentedColormap, Normalize
 from matplotlib.figure import Figure
+from matplotlib.patches import Rectangle
 from matplotlib.patheffects import withStroke
 from matplotlib.ticker import MaxNLocator
-from pyrocko import orthodrome
 
 from .arrivals import Results
-from .velocity import VelocityModel
+from .velocity import VelocityModel, local_positions
 
 KM = 1000.0
 
@@ -52,8 +53,13 @@ STYLE = {
 REFERENCE_LINE = {"color": SECONDARY, "linewidth": 1.2, "linestyle": (0, (6, 4))}
 STATION = {"marker": "^", "s": 38, "color": INK, "edgecolors": "white", "linewidths": 0.8}
 EVENT = {"marker": "o", "s": 9, "color": INK, "edgecolors": "white", "linewidths": 0.4}
-# Events where they are not the subject of the figure and must not hide what is below them.
+# Events in the overview, where single events cannot be told apart anyway.
 EVENT_FAINT = {"marker": "o", "s": 4, "color": INK, "alpha": 0.3, "linewidths": 0}
+# Coordinates (0: east, 1: north, 2: depth) on the x and y axis of the map and the two sections.
+VIEW_AXES = ((0, 1), (0, 2), (2, 1))
+# Sides of a station on which its label can be, in the order of preference.
+SIDES = np.array([(1, 1), (-1, 1), (1, -1), (-1, -1), (1, 0), (-1, 0), (0, 1), (0, -1)])
+LABEL_SIZE = 7
 
 
 def _colormap(colors: list[str]) -> LinearSegmentedColormap:
@@ -137,44 +143,44 @@ def _header(fig: Figure, title: str, subtitle: str) -> None:
     fig.text(0.01, 1 - 23 / height, subtitle, va="top", color=SECONDARY)
 
 
-def _scatter_views(view, stations: np.ndarray, events: np.ndarray, event_style: dict) -> None:
-    """Draw stations and events (east, north, depth in km) in the three panels of a view."""
-    for ax, (i, j) in zip(view, ((0, 1), (0, 2), (2, 1)), strict=False):
-        ax.scatter(events[:, i], events[:, j], zorder=3, **event_style)
-        ax.scatter(stations[:, i], stations[:, j], zorder=4, **STATION)
+def _scatter(view, points: np.ndarray, **style) -> None:
+    """Draw points (east, north, depth in km) in the map and the two sections of a view."""
+    for ax, (i, j) in zip(view, VIEW_AXES, strict=False):
+        ax.scatter(points[:, i], points[:, j], **style)
 
 
-def _label_stations(ax, names: list[str], positions: np.ndarray, fontsize: float = 7) -> None:
-    """Write the station codes next to the stations, where they overlap least with others."""
-    anchors = ax.transData.transform(positions) * 72 / ax.figure.dpi  # in points
-    taken = [(x - 5, y - 5, x + 5, y + 5) for x, y in anchors]  # the station symbols
-    sides = [(1, 1), (-1, 1), (1, -1), (-1, -1), (1, 0), (-1, 0), (0, 1), (0, -1)]
-    for name, position, (x, y) in zip(names, positions, anchors, strict=True):
-        width, height = 0.68 * fontsize * len(name), fontsize
+def _label_stations(ax, names: list[str], positions: np.ndarray) -> None:
+    """Write the station codes next to the stations.
 
-        def box(side, x=x, y=y, width=width, height=height):
-            left = x + 6 * side[0] - width * (1 - side[0]) / 2
-            lower = y + 6 * side[1] - height * (1 - side[1]) / 2
-            return left, lower, left + width, lower + height
-
-        def overlap(side):
-            a = box(side)
-            return sum(
-                max(min(a[2], b[2]) - max(a[0], b[0]), 0)
-                * max(min(a[3], b[3]) - max(a[1], b[1]), 0)
-                for b in taken
-            )
-
-        side = min(sides, key=overlap)
-        taken.append(box(side))
+    A label goes to a side of its station where it does not overlap with
+    other stations or the labels placed before it. Where no side is free, as
+    in a dense network, and for stations outside the axes, it is left out.
+    """
+    points = 72 / ax.figure.dpi
+    anchors = ax.transData.transform(positions) * points
+    frame = ax.get_window_extent().get_points() * points
+    lower, upper = anchors - 5, anchors + 5  # corners of the boxes that are taken
+    for name, position, anchor in zip(names, positions, anchors, strict=True):
+        if np.any(anchor < frame[0]) or np.any(anchor > frame[1]):
+            continue
+        size = np.array([0.68 * LABEL_SIZE * len(name), LABEL_SIZE])
+        corners = anchor + 6 * SIDES + size * (SIDES - 1) / 2  # of the eight possible boxes
+        overlap = np.minimum(corners[:, None] + size, upper) - np.maximum(corners[:, None], lower)
+        inside = np.minimum(corners + size, frame[1]) - np.maximum(corners, frame[0])
+        crowding = overlap.clip(0).prod(axis=2).sum(axis=1) - inside.clip(0).prod(axis=1)
+        best = crowding.argmin()
+        if crowding[best] > -0.95 * size.prod():
+            continue
+        lower = np.vstack([lower, corners[best]])
+        upper = np.vstack([upper, corners[best] + size])
         ax.annotate(
             name,
             position,
-            (6 * side[0], 6 * side[1]),
+            6 * SIDES[best],
             textcoords="offset points",
-            ha=("right", "center", "left")[side[0] + 1],
-            va=("top", "center", "bottom")[side[1] + 1],
-            fontsize=fontsize,
+            ha=("right", "center", "left")[SIDES[best, 0] + 1],
+            va=("top", "center", "bottom")[SIDES[best, 1] + 1],
+            fontsize=LABEL_SIZE,
             path_effects=[withStroke(linewidth=1.5, foreground="white")],
             zorder=5,
         )
@@ -197,40 +203,40 @@ def plot_geometry(
     # One label per station: the sensors of a borehole chain share their code.
     codes = sorted(set(names))
     labelled = stations[[names.index(code) for code in codes], :2]
-    model_extent = [(axis[0] / KM, axis[-1] / KM) for axis in velocity_model.axes]
-    low, high = np.floor(events.min(axis=0) - 0.5), np.ceil(events.max(axis=0) + 0.5)
-    figures = [
-        (
-            "stations_events.png",
-            7.0,
-            model_extent,
-            EVENT_FAINT,
-            "Stations and events",
-            f"{len(codes)} stations with {len(names)} sensors and {len(events)} events.\n"
-            "The frame is the boundary of the velocity model. Depth below sea level.",
-        ),
-        (
-            "events.png",
-            5.0,
-            list(zip(low, high, strict=True)),
-            EVENT,
-            "Hypocentres",
-            f"{len(events)} events and the stations above them. Depth below sea level.",
-        ),
-    ]
-    paths = []
-    for filename, map_width, extent, event_style, title, subtitle in figures:
+
+    def figure(filename, extent, map_width, event_style, title, subtitle):
         fig, (view,) = _three_views(velocity_model, extent, map_width=map_width)
         ax_map, _, _, corner = view
-        _scatter_views(view, stations, events, event_style)
+        _scatter(view, events, zorder=3, **event_style)
+        _scatter(view, stations, zorder=4, **STATION)
         _label_stations(ax_map, codes, labelled)
         _title(ax_map, title, subtitle)
         corner.axis("off")
         for label, style in (("Station", STATION), ("Event", event_style)):
             corner.scatter([], [], label=label, **style)
         corner.legend(loc="center", handletextpad=0.2)
-        paths.append(_save(fig, directory / filename))
-    return paths
+        return _save(fig, directory / filename)
+
+    low, high = np.floor(events.min(axis=0) - 0.5), np.ceil(events.max(axis=0) + 0.5)
+    return [
+        figure(
+            "stations_events.png",
+            [(axis[0] / KM, axis[-1] / KM) for axis in velocity_model.axes],
+            7.0,
+            EVENT_FAINT,
+            "Stations and events",
+            f"{len(codes)} stations with {len(names)} sensors and {len(events)} events.\n"
+            "The frame is the boundary of the velocity model. Depth below sea level.",
+        ),
+        figure(
+            "events.png",
+            list(zip(low, high, strict=True)),
+            5.0,
+            EVENT,
+            "Hypocentres",
+            f"{len(events)} events and the stations above them. Depth below sea level.",
+        ),
+    ]
 
 
 def _slices(fig, view, axes, index, field, colors, limits, label) -> None:
@@ -241,9 +247,12 @@ def _slices(fig, view, axes, index, field, colors, limits, label) -> None:
     half = (east[1] - east[0]) / 2
     cmap, norm = _colormap(colors), Normalize(*limits)
 
-    def image(ax, values, x, y):
-        """Draw `values`, indexed [x, y], without changing the axis limits."""
-        xlim, ylim = ax.get_xlim(), ax.get_ylim()
+    slices = (
+        (ax_map, field[:, :, k], east, north, east[i], north[j]),
+        (ax_we, field[:, j, :], east, depth, east[i], depth[k]),
+        (ax_sn, field[i, :, :].T, depth, north, depth[k], north[j]),
+    )
+    for ax, values, x, y, x_slice, y_slice in slices:
         ax.imshow(
             values.T,
             origin="lower",
@@ -253,18 +262,8 @@ def _slices(fig, view, axes, index, field, colors, limits, label) -> None:
             aspect="auto",
             interpolation="nearest",
         )
-        ax.set(xlim=xlim, ylim=ylim)
-
-    image(ax_map, field[:, :, k], east, north)
-    image(ax_we, field[:, j, :], east, depth)
-    image(ax_sn, field[i, :, :].T, depth, north)
-    for ax, x, y in (
-        (ax_map, east[i], north[j]),
-        (ax_we, east[i], depth[k]),
-        (ax_sn, depth[k], north[j]),
-    ):
-        ax.axvline(x, **REFERENCE_LINE)
-        ax.axhline(y, **REFERENCE_LINE)
+        ax.axvline(x_slice, **REFERENCE_LINE)
+        ax.axhline(y_slice, **REFERENCE_LINE)
 
     # Depth profile below the crossing point and the range of the values at each depth.
     # Its value axis is the colour bar below it.
@@ -301,15 +300,20 @@ def plot_model(
     index = [int(np.abs(axis - x / KM).argmin()) for axis, x in zip(axes, point, strict=True)]
     east, north, depth = (axis[n] for axis, n in zip(axes, index, strict=True))
     subtitle = (
-        f"Map at {depth:.1f} km depth; sections at {north:.1f} km north and {east:.1f} km east.\n"
-        "Lower right: profile where the dashed lines cross, and range in the model."
+        f"Map at {depth:g} km depth; sections at {north:g} km north and {east:g} km east.\n"
+        "Lower right: profile where the dashed lines cross, and range in the model.\n"
+        "Triangles: stations. Box: region of the events."
     )
+    low, high = events.min(axis=0) / KM, events.max(axis=0) / KM
 
     def figure(filename, panels):
         fig, views = _three_views(velocity_model, extent, len(panels))
         for view, (title, field, colors, limits, label) in zip(views, panels, strict=True):
             _slices(fig, view, axes, index, field, colors, limits, label)
-            _scatter_views(view, stations / KM, events / KM, EVENT_FAINT)
+            _scatter(view, stations / KM, zorder=4, **STATION)
+            for ax, (i, j) in zip(view, VIEW_AXES, strict=False):
+                size = high[i] - low[i], high[j] - low[j]
+                ax.add_patch(Rectangle((low[i], low[j]), *size, fill=False, edgecolor=INK))
             _title(view[0], title, subtitle)
         return _save(fig, directory / filename)
 
@@ -345,14 +349,6 @@ def plot_model(
     return paths
 
 
-def _offsets(results: Results, events: np.ndarray) -> np.ndarray:
-    """Vectors (east, north, depth) from events (n, 3) to the stations: (n, n_stations, 3)."""
-    lat, lon = np.array([station.effective_latlon for station in results.stations]).T
-    north, east = orthodrome.latlon_to_ne_numpy(results.lat, results.lon, lat, lon)
-    depth = [station.depth - station.elevation for station in results.stations]
-    return np.column_stack([east, north, depth])[None] - events[:, None]
-
-
 def _chart(ax, grid: str) -> None:
     """Axes of a chart: open frame and a hairline grid."""
     ax.spines[["top", "right"]].set_visible(False)
@@ -360,15 +356,8 @@ def _chart(ax, grid: str) -> None:
     ax.tick_params(length=0)
 
 
-@matplotlib.rc_context(STYLE)
-def plot_traveltimes(results: Results, directory: Path) -> list[Path]:
-    """Travel times (arrival time minus origin time) against distance and direction."""
-    tp, ts = results.traveltimes
-    n_events, n_stations = tp.shape
-    distance = np.linalg.norm(_offsets(results, results.events), axis=2)
-    count = f"{n_events} events at {n_stations} sensors"
-
-    # Travel time against distance, and Wadati diagram.
+def _distance_figure(tp, ts, distance, data: str) -> Figure:
+    """Travel time against hypocentral distance, and Wadati diagram."""
     fig = Figure(figsize=(10, 4.9), layout="constrained")
     ax_time, ax_wadati = fig.subplots(1, 2)
     farthest = np.unravel_index(distance.argmax(), distance.shape)
@@ -389,36 +378,35 @@ def plot_traveltimes(results: Results, directory: Path) -> list[Path]:
     ax_wadati.scatter(tp, ts - tp, s=5, color=GREEN, alpha=0.35, linewidths=0)
     ax_wadati.plot([0, tp.max()], [0, slope * tp.max()], **REFERENCE_LINE)
     ax_wadati.annotate(
-        f"Line through the origin:\nslope {slope:.3f}, Vp/Vs = {1 + slope:.3f}",
+        f"Line through the origin: slope {slope:.3f}.\n"
+        f"Vp/Vs = {1 + slope:.3f} is an average along all\n"
+        "ray paths, not the value at the sources.",
         (0.6 * tp.max(), 0.6 * slope * tp.max()),
-        (10, -24),
+        (10, -40),
         textcoords="offset points",
     )
     ax_wadati.set(xlabel="P travel time [s]", ylabel="S minus P travel time [s]")
     ax_wadati.set(xlim=(0, None), ylim=(0, None), title="Wadati diagram")
     for ax in (ax_time, ax_wadati):
         _chart(ax, "both")
-    _header(fig, "Travel times of P and S waves", f"Arrival time minus origin time, {count}.")
-    paths = [_save(fig, directory / "traveltimes_distance.png")]
+    _header(fig, "Travel times of P and S waves", f"Arrival time minus origin time, {data}.")
+    return fig
 
-    # Direction of the stations as seen from the centre of the events.
-    east, north, _ = _offsets(results, results.events.mean(axis=0)[None])[0].T
-    azimuth = np.degrees(np.arctan2(east, north)) % 360.0
-    epicentral = np.hypot(east, north) / KM
 
-    # Statistics for each station, ordered by azimuth.
+def _station_figure(tp, ts, labels: list[str], azimuth, epicentral, data: str) -> Figure:
+    """Range of the travel times at each sensor; the sensors are ordered by azimuth."""
     order = np.lexsort((epicentral, azimuth))
-    rows = np.arange(n_stations)
-    fig = Figure(figsize=(10, 1.5 + 0.22 * n_stations), layout="constrained")
+    rows = np.arange(len(labels))
+    fig = Figure(figsize=(10, 1.5 + 0.22 * len(labels)), layout="constrained")
     ax_distance, *ax_times = fig.subplots(1, 4, sharey=True, width_ratios=[1, 2, 2, 2])
     ax_distance.barh(rows, epicentral[order], height=0.45, color=AXIS)
-    ax_distance.set(xlabel="Epicentral distance [km]", ylim=(n_stations - 0.4, -0.6))
-    ax_distance.set_yticks(rows, [results.stations[k].nsl_string().rstrip(".") for k in order])
-    statistics = [
+    ax_distance.set(xlabel="Epicentral distance [km]", ylim=(len(labels) - 0.4, -0.6))
+    ax_distance.set_yticks(rows, [labels[k] for k in order])
+    statistics = (
         ("P travel time [s]", tp, BLUE),
         ("S travel time [s]", ts, ORANGE),
         ("S / P travel time", ts / tp, GREEN),
-    ]
+    )
     for ax, (label, values, color) in zip(ax_times, statistics, strict=True):
         low, q1, median, q3, high = np.percentile(values[:, order], [0, 25, 50, 75, 100], axis=0)
         ax.hlines(rows, low, high, color=SECONDARY, linewidth=0.8)
@@ -442,21 +430,30 @@ def plot_traveltimes(results: Results, directory: Path) -> list[Path]:
     _header(
         fig,
         "Travel times at each station, ordered by azimuth",
-        f"Arrival time minus origin time, {count}. Azimuth and distance from the centre of the "
-        "events.\nDot: median; bar: central half of the events; line: all events.",
+        f"Arrival time minus origin time, {data}.\n"
+        "Azimuth and distance from the centre of the events. "
+        "Dot: median; bar: central half of the events; line: all events.",
     )
-    paths.append(_save(fig, directory / "traveltimes_stations.png"))
+    return fig
 
-    # Mean velocity along the path and S/P ratio as a function of direction.
-    quantities = [
+
+def _direction_figure(tp, ts, distance, azimuth, epicentral) -> Figure:
+    """Mean velocity along the path and S/P ratio at the azimuth and distance of each sensor."""
+    quantities = (
         ("Mean P velocity along the path [km/s]", distance / tp / KM, BLUES),
         ("Mean S velocity along the path [km/s]", distance / ts / KM, ORANGES),
         ("S / P travel time", ts / tp, GREENS),
-    ]
-    # The distance labels go into the widest gap between the stations.
+    )
+    # The distance labels go into the widest gap between the stations. The
+    # outermost one is left out: it would run into the labels of the directions.
     sorted_azimuth = np.sort(azimuth)
     gaps = np.diff(sorted_azimuth, append=sorted_azimuth[0] + 360.0)
     label_azimuth = sorted_azimuth[gaps.argmax()] + gaps.max() / 2
+    limit = 1.05 * epicentral.max()
+
+    def distance_label(value, _):
+        return f"{value:.0f} km" if value < 0.85 * limit else ""
+
     fig = Figure(figsize=(11, 4.9), layout="constrained")
     polar = fig.subplots(1, 3, subplot_kw={"projection": "polar"})
     for ax, (label, values, colors) in zip(polar, quantities, strict=True):
@@ -473,9 +470,9 @@ def plot_traveltimes(results: Results, directory: Path) -> list[Path]:
             zorder=3,
         )
         ax.set_thetagrids(range(0, 360, 45), ["N", "NE", "E", "SE", "S", "SW", "W", "NW"])
-        ax.set_rlim(0, None)
+        ax.set_rlim(0, limit)
         ax.yaxis.set_major_locator(MaxNLocator(4))
-        ax.yaxis.set_major_formatter("{x:.0f} km")
+        ax.yaxis.set_major_formatter(distance_label)
         ax.set_rlabel_position(label_azimuth)
         ax.spines["polar"].set_visible(False)
         colorbar = fig.colorbar(marks, ax=ax, orientation="horizontal", shrink=0.75, pad=0.08)
@@ -487,8 +484,37 @@ def plot_traveltimes(results: Results, directory: Path) -> list[Path]:
         fig,
         "Travel times in different directions",
         f"Each dot is a sensor at its azimuth and epicentral distance from the centre of the "
-        f"events; mean over {n_events} events.\n"
+        f"events; mean over {len(tp)} events.\n"
         "Velocity along the path: hypocentral distance divided by travel time.",
     )
-    paths.append(_save(fig, directory / "traveltimes_direction.png"))
-    return paths
+    return fig
+
+
+@matplotlib.rc_context(STYLE)
+def plot_traveltimes(results: Results, directory: Path) -> list[Path]:
+    """Travel times (arrival time minus origin time) against distance and direction.
+
+    The figures show the "observed" times, which include the pick noise, and
+    the modelled times where an arrival has no observation.
+    """
+    tp, ts = np.where(np.isnan(results.observed), results.traveltimes, results.observed)
+    noise = 1e3 * np.nan_to_num(results.observed - results.traveltimes).std(axis=(1, 2))
+    data = f"{tp.shape[0]} events at {tp.shape[1]} sensors"
+    if noise.max() >= 0.05:
+        data += f", with pick noise (standard deviation {noise[0]:.0f} ms for P, "
+        data += f"{noise[1]:.0f} ms for S)"
+
+    stations = local_positions(results.lat, results.lon, results.stations)
+    distance = np.linalg.norm(stations - results.events[:, None], axis=2)
+    # Direction of the stations as seen from the centre of the events.
+    east, north, _ = (stations - results.events.mean(axis=0)).T
+    azimuth = np.degrees(np.arctan2(east, north)) % 360.0
+    epicentral = np.hypot(east, north) / KM
+    labels = [station.nsl_string().rstrip(".") for station in results.stations]
+
+    figures = {
+        "traveltimes_distance.png": _distance_figure(tp, ts, distance, data),
+        "traveltimes_stations.png": _station_figure(tp, ts, labels, azimuth, epicentral, data),
+        "traveltimes_direction.png": _direction_figure(tp, ts, distance, azimuth, epicentral),
+    }
+    return [_save(fig, directory / name) for name, fig in figures.items()]
