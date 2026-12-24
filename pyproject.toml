@@ -1,0 +1,36 @@
+[project]
+name = "eikonal3d"
+version = "0.1.0"
+description = "Synthetic P- and S-wave arrival times in 3-D velocity models, computed with the Pyrocko eikonal solver"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "matplotlib>=3.11.2",
+    "numpy>=2.5.5",
+    "pydantic>=2.14.4",
+    "pyrocko>=2026.11.20",
+    "pyyaml>=6.0.5",
+    "scipy>=1.18.1",
+]
+
+[project.scripts]
+eikonal3d = "eikonal3d.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.12.3,<0.13.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "ruff>=0.17.8",
+]
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
