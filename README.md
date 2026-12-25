@@ -62,9 +62,9 @@ Limitations in short (details in [docs/method.md](docs/method.md)): first
 arrivals only; smooth models (a warning is printed for sharp velocity
 contrasts); flat earth, no topography; solver errors of a few tenths of a
 millisecond for the example, a few milliseconds in less favourable 3-D
-geometries (up to 20 ms for S waves along a thin slow zone, see
-`config_dike.yaml`), and up to 2 % for paths that run along the near-surface
-layers.
+geometries (S waves along a thin zone of low or high velocity: up to about
+20 ms in `config_dike.yaml`), and up to 2 % for paths that run along the
+near-surface layers.
 
 ## Input
 
@@ -174,13 +174,18 @@ a centre and a change of Vp and Vs in percent there:
 * `!eikonal3d.GaussianAnomaly`: a Gaussian with the standard deviations
   `sigma` in east, north and depth direction.
 * `!eikonal3d.EllipsoidAnomaly`: a thin, inclined ellipsoid, like a dike or a
-  fault zone. Its axes are `length` along `strike`, `width` down `dip` and
-  `length / aspect_ratio`, its thickness, across. Strike and dip are those of
-  a fault in Pyrocko: the strike in degrees clockwise from north, the dip from
-  the horizontal, and the ellipsoid dips to the right of the strike direction
-  (add 180° to the strike for the other side). The velocity change is largest
-  in the centre, half of that on the surface of the ellipsoid, and falls off
-  like a Gaussian. The thickness has to be at least two node spacings.
+  fault zone. Its axes are `length` along `strike`, `width` down `dip` (not
+  the thickness) and `length / aspect_ratio`, its thickness, across; a longer
+  ellipsoid of the same aspect ratio is thicker as well. Strike and dip are
+  those of a fault in Pyrocko: the strike in degrees clockwise from north, the
+  dip from the horizontal, and the ellipsoid dips to the right of the strike
+  direction (add 180° to the strike for the other side). The velocity change
+  is largest in the centre, half of that on the surface of the ellipsoid, and
+  falls off like a Gaussian: a tenth is left at 1.8 times that size.
+
+An anomaly has to be at least two node spacings thick (for a Gaussian one,
+2.355 times its smallest `sigma`), and the changes of several anomalies
+multiply.
 
 `config_dike.yaml` is the example with such an anomaly in place of the
 Gaussian ones: a zone of low velocities and high Vp/Vs through the
@@ -201,7 +206,7 @@ to three node spacings.
 The background model of the example, `meta/west_bohemia.nd`, is the 1-D model
 of the West Bohemia swarm region of Málek et al. (2005) as tabulated by
 Horálek & Šílený (2013, Table 3a), with Vp/Vs = 1.67; the values above 0.2 km
-and below 10 km depth are an extrapolation. The three anomalies of the example
+and below 10 km depth are an extrapolation. The three anomalies of `config.yaml`
 are illustrative and not a published model: a body of high Vp/Vs in the focal
 zone, a fast upper crust in the north-west and a slow shallow basin in the
 south.

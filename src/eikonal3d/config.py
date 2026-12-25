@@ -74,6 +74,9 @@ class Anomaly(Object):
     dvp_percent = Float.T(default=0.0, help="P-velocity change in the centre.")
     dvs_percent = Float.T(default=0.0, help="S-velocity change in the centre.")
 
+    thickness_is = ""
+    """How the thickness follows from the settings, for messages."""
+
     def shape(self, east, north, depth):
         """Share of the velocity change at the given positions: 1 in the centre, 0 far away."""
         raise NotImplementedError
@@ -83,16 +86,35 @@ class Anomaly(Object):
         """Smallest extent: between the points with half of the velocity change."""
         raise NotImplementedError
 
+    def size_problems(self):
+        """Messages about the values that give the anomaly its size and orientation."""
+        raise NotImplementedError
+
     def problems(self, spacing: float):
         """Messages about values that cannot be used in a grid with this node spacing."""
-        if min(self.dvp_percent, self.dvs_percent) <= -100.0:
+        if type(self) is Anomaly:
+            yield "an anomaly has to be a GaussianAnomaly or an EllipsoidAnomaly"
+        elif not np.isfinite(np.hstack([value for _, value in self.T.ipropvals(self)])).all():
+            yield "the values of an anomaly have to be finite numbers"
+        elif min(self.dvp_percent, self.dvs_percent) <= -100.0:
             yield "an anomaly cannot lower the velocity by 100 % or more"
+        elif self.dvp_percent == 0.0 == self.dvs_percent:
+            yield "an anomaly needs a dvp_percent or a dvs_percent other than 0"
+        elif problems := list(self.size_problems()):
+            yield from problems
+        elif self.thickness < 2.0 * spacing:
+            yield (
+                f"an anomaly of {self.thickness:g} m thickness ({self.thickness_is}) is not "
+                f"resolved by the grid; at least two node spacings ({2.0 * spacing:g} m) are needed"
+            )
 
 
 class GaussianAnomaly(Anomaly):
     """Velocity perturbation with a Gaussian shape along east, north and depth."""
 
     sigma = Tuple.T(3, Float.T(), help="Standard deviation in east, north and depth direction.")
+
+    thickness_is = "2.355 times the smallest sigma"
 
     def shape(self, east, north, depth):
         offsets = zip((east, north, depth), self.center, self.sigma, strict=True)
@@ -102,8 +124,7 @@ class GaussianAnomaly(Anomaly):
     def thickness(self) -> float:
         return 2.0 * np.sqrt(2.0 * np.log(2.0)) * min(self.sigma)
 
-    def problems(self, spacing):
-        yield from super().problems(spacing)
+    def size_problems(self):
         if min(self.sigma) <= 0.0:
             yield "the sigma of an anomaly has to be positive in all directions"
 
@@ -114,18 +135,20 @@ class EllipsoidAnomaly(Anomaly):
     The ellipsoid has the axes `length` along strike, `width` down dip and
     `length / aspect_ratio`, its thickness, across. The velocity change is
     largest in the centre, half of that on the surface of the ellipsoid, and
-    falls off like a Gaussian.
+    falls off like a Gaussian: a tenth is left at 1.8 times that size.
     """
 
-    strike = Float.T(default=0.0, help="Direction of the long axis, clockwise from north [deg].")
+    strike = Float.T(default=0.0, help="Direction of `length`, clockwise from north [deg].")
     dip = Float.T(
         default=90.0,
         help="Angle from the horizontal, 0 to 90 deg. As for a fault, the ellipsoid dips to the "
         "right of the strike direction; add 180 deg to the strike for the other side.",
     )
     length = Float.T(help="Extent along strike.")
-    width = Float.T(help="Extent down dip.")
+    width = Float.T(help="Extent down dip (not the thickness).")
     aspect_ratio = Float.T(default=10.0, help="Length divided by thickness.")
+
+    thickness_is = "the smallest of length, width and length / aspect_ratio"
 
     @property
     def thickness(self) -> float:
@@ -151,16 +174,9 @@ class EllipsoidAnomaly(Anomaly):
         )
         return 0.5**radius_squared
 
-    def problems(self, spacing):
-        yield from super().problems(spacing)
-        if not min(self.length, self.width, self.aspect_ratio) > 0.0:
+    def size_problems(self):
+        if min(self.length, self.width, self.aspect_ratio) <= 0.0:
             yield "length, width and aspect_ratio of an ellipsoid anomaly have to be positive"
-        elif not self.thickness >= 2.0 * spacing:
-            yield (
-                f"an ellipsoid anomaly of {self.thickness:g} m "
-                "length, width or thickness (length / aspect_ratio) is not resolved by the grid; "
-                f"at least two node spacings ({2.0 * spacing:g} m) are needed"
-            )
         if not 0.0 <= self.dip <= 90.0:
             yield "the dip of an ellipsoid anomaly has to be between 0 and 90 degrees"
 
@@ -251,6 +267,9 @@ class Config(HasPaths):
         if builder is not None:
             if not builder.spacing > 0.0:
                 yield "velocity_model.builder.spacing has to be positive"
+            origin = (builder.origin_lat, builder.origin_lon, builder.background_elevation)
+            if not np.isfinite(origin).all():
+                yield "velocity_model.builder: origin and background_elevation have to be finite"
             for name in ("east_range", "north_range", "depth_range"):
                 low, high = getattr(builder, name)
                 if not high - low >= 6 * builder.spacing:

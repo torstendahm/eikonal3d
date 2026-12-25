@@ -205,6 +205,12 @@ def build_model(config: ModelBuilderConfig) -> VelocityModel:
 
     for anomaly in config.anomalies:
         change = anomaly.shape(east, north, depth)
+        if change.max() < 0.1:
+            logger.warning(
+                "The anomaly centred at %g, %g, %g m (east, north, depth) lies outside of the "
+                "model: less than a tenth of its velocity change is left inside.",
+                *anomaly.center,
+            )
         vp *= 1.0 + anomaly.dvp_percent / 100.0 * change
         vs *= 1.0 + anomaly.dvs_percent / 100.0 * change
 

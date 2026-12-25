@@ -161,6 +161,42 @@ def test_builder(tmp_path):
     assert model.vp[i, j, k + 1] == pytest.approx(one_sigma)
 
 
+def test_several_anomalies_multiply_the_background(tmp_path, caplog):
+    (tmp_path / "background.nd").write_text("0.0 4.0 2.0 2.6\n3.0 6.0 3.5 2.6\n")
+    anomalies = [
+        GaussianAnomaly(center=(500.0, 0.0, 500.0), sigma=(800.0, 300.0, 600.0), dvp_percent=-10.0),
+        EllipsoidAnomaly(
+            center=(-500.0, 500.0, 2000.0), strike=30.0, dip=60.0, length=3000.0, width=2000.0,
+            aspect_ratio=5.0, dvp_percent=20.0, dvs_percent=-5.0,
+        ),
+    ]  # fmt: skip
+    # Thickness: between the points with half of the change, along the thinnest direction.
+    assert anomalies[0].thickness == pytest.approx(2.3548 * 300.0, rel=1e-4)
+    assert anomalies[0].shape(500.0, 0.5 * anomalies[0].thickness, 500.0) == pytest.approx(0.5)
+
+    def build(anomalies):
+        config = ModelBuilderConfig(
+            origin_lat=50.2, origin_lon=12.4, east_range=(-2000.0, 2000.0),
+            north_range=(-2000.0, 2000.0), depth_range=(0.0, 3000.0), spacing=250.0,
+            background_path="background.nd", anomalies=anomalies,
+        )  # fmt: skip
+        config.set_basepath(str(tmp_path))
+        return build_model(config)
+
+    background, model = build([]), build(anomalies)
+    assert background.vp.min() < 4200.0 and background.vp.max() > 5800.0
+    east, north, depth = np.meshgrid(*model.axes, indexing="ij", sparse=True)
+    first, second = (anomaly.shape(east, north, depth) for anomaly in anomalies)
+    assert model.vp == pytest.approx(background.vp * (1.0 - 0.1 * first) * (1.0 + 0.2 * second))
+    assert model.vs == pytest.approx(background.vs * (1.0 - 0.05 * second))
+    assert "outside of the model" not in caplog.text
+
+    # An anomaly that has no effect is most likely a mistake.
+    far = GaussianAnomaly(center=(9000.0, 0.0, 500.0), sigma=(800.0, 800.0, 600.0), dvp_percent=5.0)
+    assert build([far]).vp == pytest.approx(background.vp, rel=1e-6)
+    assert "The anomaly centred at 9000, 0, 500 m" in caplog.text
+
+
 # A dike that strikes north-north-west and dips steeply to the east-north-east.
 DIKE = EllipsoidAnomaly(
     center=(1000.0, -500.0, 6000.0),
@@ -183,7 +219,9 @@ def test_ellipsoid_anomaly_has_the_given_strike_dip_and_size():
     def share(offset):
         return float(DIKE.shape(*(np.array(DIKE.center) + offset)))
 
-    assert DIKE.thickness == 1000.0
+    assert DIKE.thickness == 1000.0  # length / aspect ratio
+    narrow = EllipsoidAnomaly(center=(0.0, 0.0, 0.0), length=8000.0, width=300.0, aspect_ratio=4.0)
+    assert narrow.thickness == 300.0  # the smallest extent
     assert share(np.zeros(3)) == 1.0
     # Half of the change on the surface of the ellipsoid, at the ends of its three axes.
     for extent, axis in ((12000.0, ALONG), (8000.0, DOWN_DIP), (1000.0, ACROSS)):
@@ -248,7 +286,7 @@ def test_waves_that_cross_the_dike_are_late(dike_model, phase, velocity, change)
     slowness = 1.0 / (velocity * (1.0 + change * 0.5 ** ((2.0 * s / 1000.0) ** 2)))
     straight = np.trapezoid(slowness, s)
     delay = straight - 8000.0 / velocity
-    assert delay > 0.02  # 23 ms for P, 86 ms for S
+    assert delay > 0.02  # 23 ms for P, 83 ms for S
     crossing = solver.traveltimes(centre + 4000.0 * ACROSS, np.array([centre - 4000.0 * ACROSS]))
     assert crossing[0] == pytest.approx(straight, abs=0.04 * delay)
 

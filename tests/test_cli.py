@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from eikonal3d.cli import main
+from eikonal3d.cli import load_inputs, main
 from eikonal3d.config import InputError, load_config
 from eikonal3d.velocity import VelocityModel
 
@@ -62,13 +62,23 @@ def test_configuration(config_path):
 
 def ellipsoid(**values) -> tuple[str, str]:
     """Replacement that adds an ellipsoid anomaly to CONFIG, whose node spacing is 500 m."""
-    settings = {"length": 8000.0, "width": 4000.0, "aspect_ratio": 8.0, "dip": 80.0} | values
+    settings = {"length": 8000.0, "width": 4000.0, "aspect_ratio": 8.0, "dip": 80.0}
+    settings |= {"dvs_percent": -10.0} | values
     lines = [f"      {key}: {value}" for key, value in settings.items()]
     anomaly = (
         "    anomalies:\n    - !eikonal3d.EllipsoidAnomaly\n      center: [0.0, 0.0, 6000.0]\n"
     )
     old = "    background_elevation: 600.0"
     return old, old + "\n" + anomaly + "\n".join(lines)
+
+
+def gaussian(**values) -> tuple[str, str]:
+    """Replacement that adds a Gaussian anomaly to CONFIG."""
+    settings = {"center": [0.0, 0.0, 6000.0], "sigma": [3000.0, 3000.0, 2000.0]}
+    settings |= {"dvp_percent": 5.0} | values
+    lines = [f"      {key}: {value}".replace("'", "") for key, value in settings.items()]
+    old = "    background_elevation: 600.0"
+    return old, f"{old}\n    anomalies:\n    - !eikonal3d.GaussianAnomaly\n" + "\n".join(lines)
 
 
 @pytest.mark.parametrize(
@@ -79,6 +89,23 @@ def ellipsoid(**values) -> tuple[str, str]:
         (*ellipsoid(width=0.0), "length, width and aspect_ratio .* have to be positive"),
         (*ellipsoid(aspect_ratio=10.0), "800 m .* is not resolved by the grid; .*1000 m"),
         (*ellipsoid(dvs_percent=-100.0), "cannot lower the velocity by 100 %"),
+        (*ellipsoid(dip=-10.0), "dip of an ellipsoid anomaly has to be between 0 and 90"),
+        (*ellipsoid(dvs_percent=0.0), "needs a dvp_percent or a dvs_percent other than 0"),
+        (*ellipsoid(strike=".nan"), "values of an anomaly have to be finite numbers"),
+        (*ellipsoid(length=".inf"), "values of an anomaly have to be finite numbers"),
+        (*gaussian(dvp_percent=-100.0), "cannot lower the velocity by 100 %"),
+        (
+            *gaussian(sigma=[3000.0, 3000.0, 400.0]),
+            "941.9.* m thickness .*smallest sigma.* not resolved",
+        ),
+        (*gaussian(center=[0.0, ".nan", 0.0]), "values of an anomaly have to be finite numbers"),
+        (
+            "    background_elevation: 600.0",
+            "    background_elevation: 600.0\n    anomalies:\n    - !eikonal3d.Anomaly\n"
+            "      center: [0.0, 0.0, 0.0]\n      dvp_percent: 5.0",
+            "has to be a GaussianAnomaly or an EllipsoidAnomaly",
+        ),
+        ("origin_lat: 50.2331", "origin_lat: .nan", "origin and background_elevation"),
         ("nworkers: 2", "nworkers: 0", "solver.nworkers has to be at least 1"),
         ("--- !eikonal3d.Config\n", "", "first line has to be '--- !eikonal3d.Config'"),
         ("solver: !eikonal3d.SolverConfig", "solver:", "has no type tag"),
@@ -93,12 +120,7 @@ def ellipsoid(**values) -> tuple[str, str]:
             "nworkers: 2\noutput: !eikonal3d.OutputConfig\n  phase_s: cake:P",
             "differ",
         ),
-        (
-            "    background_elevation: 600.0",
-            "    background_elevation: 600.0\n    anomalies:\n    - !eikonal3d.GaussianAnomaly\n"
-            "      center: [0.0, 0.0, 0.0]\n      sigma: [0.0, 1.0, 1.0]",
-            "sigma of an anomaly",
-        ),
+        (*gaussian(sigma=[0.0, 1.0, 1.0]), "sigma of an anomaly"),
         ("spacing: 500.0", "spacing: 500.0\n   oops", "config.yaml"),
     ],
 )
@@ -128,13 +150,45 @@ def test_configuration_with_an_ellipsoid_anomaly(config_path):
 
 def test_thin_anomalies_are_reported(config_path, caplog):
     main(["events", str(config_path)])
-    for values, warned in (({}, True), ({"aspect_ratio": 2.0}, False)):
-        config_path.write_text(CONFIG.replace(*ellipsoid(**values)))
-        main(["model", str(config_path)])
+
+    def warning(config):
+        config_path.write_text(config)
+        if "builder:" in config:
+            main(["model", str(config_path)])
         caplog.clear()
-        main(["plot", str(config_path)])
-        assert ("anomaly of the model is 1000 m thick, fewer than 8 nodes" in caplog.text) == warned
-        assert ("a solver.spacing of 125 m or less" in caplog.text) == warned
+        load_inputs(load_config(config_path))
+        return next((r.getMessage() for r in caplog.records if "thinnest anomaly" in r.message), "")
+
+    # An ellipsoid of 1000 m thickness in a grid of 500 m spacing.
+    dike = CONFIG.replace(*ellipsoid())
+    assert "is 1000 m thick, fewer than 8 nodes of the solver (500 m spacing)" in warning(dike)
+    assert "a solver.spacing of 125 m or less" in warning(dike)
+    assert not warning(CONFIG.replace(*ellipsoid(aspect_ratio=2.0)))
+    # What counts is the spacing of the solver, and the advice is one that ends the warning.
+    assert "(250 m spacing)" in warning(
+        dike.replace("nworkers: 2", "nworkers: 2\n  spacing: 250.0")
+    )
+    assert not warning(dike.replace("nworkers: 2", "nworkers: 2\n  spacing: 125.0"))
+    third = CONFIG.replace(*ellipsoid(aspect_ratio=6.0))
+    assert "is 1333.33 m thick" in warning(third)
+    assert "a solver.spacing of 166.6 m or less" in warning(third)
+    assert not warning(third.replace("nworkers: 2", "nworkers: 2\n  spacing: 166.6"))
+
+    # A Gaussian is as thick as 2.355 times its smallest sigma; the thinnest anomaly counts.
+    thin = "\n    - !eikonal3d.GaussianAnomaly\n      center: [0.0, 0.0, 3000.0]\n"
+    thin += "      sigma: [4000.0, 600.0, 3000.0]\n      dvp_percent: 5.0"
+    assert "is 1412.89 m thick" in warning(CONFIG.replace(*gaussian(sigma=[4000.0, 600.0, 3000.0])))
+    assert not warning(CONFIG.replace(*gaussian(sigma=[4000.0, 1800.0, 3000.0])))
+    old, new = ellipsoid(aspect_ratio=2.0)
+    assert "is 1412.89 m thick" in warning(CONFIG.replace(old, new + thin))
+    old, new = gaussian(sigma=[4000.0, 600.0, 3000.0])
+    assert "is 1000 m thick" in warning(
+        CONFIG.replace(old, new + ellipsoid()[1].split("anomalies:")[1])
+    )
+
+    # Grid files that are used as they are have no anomalies to judge.
+    generated = dike[dike.index("  builder:") : dike.index("solver:")]
+    assert not warning(dike.replace(generated, ""))
 
 
 def test_all_steps(config_path, caplog):

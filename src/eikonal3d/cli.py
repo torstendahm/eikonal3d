@@ -234,7 +234,7 @@ def load_inputs(config: Config) -> tuple[VelocityModel, list[model.Station], lis
             thinnest,
             MIN_NODES_ACROSS,
             velocity_model.spacing,
-            thinnest / MIN_NODES_ACROSS,
+            np.floor(10.0 * thinnest / MIN_NODES_ACROSS) / 10.0,
         )
 
     path = config.events.expand_path(config.events.path)

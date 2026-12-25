@@ -47,26 +47,27 @@ velocity_model: !eikonal3d.VelocityModelConfig
     background_elevation: 600.0
     anomalies:
     # An ellipsoid with the axes `length` along strike, `width` down dip and
-    # `length / aspect_ratio` (here 1 km) across. The velocity change is largest
-    # in the centre, half of that on the surface of the ellipsoid, and falls off
-    # like a Gaussian (Vp/Vs 1.67 -> 1.80 in the centre).
+    # `length / aspect_ratio`, its thickness (here 1 km), across. The velocity
+    # change is largest in the centre, half of that on the surface of the
+    # ellipsoid, and falls off like a Gaussian: a tenth is left at 1.8 times
+    # that size (Vp/Vs 1.67 -> 1.80 in the centre).
     - !eikonal3d.EllipsoidAnomaly
       center: [0.0, 0.0, 11000.0]  # east, north, depth
-      strike: 340.0                # direction of the long axis, clockwise from north
+      strike: 340.0                # direction of `length`, clockwise from north
       dip: 80.0                    # from the horizontal; dips to the right of the
                                    # strike direction, here to the east-north-east
-      length: 8000.0
-      width: 6000.0
+                                   # (strike 160.0 for the west-south-west)
+      length: 8000.0               # along strike
+      width: 6000.0                # down dip (not the thickness)
       aspect_ratio: 8.0            # length / thickness
       dvp_percent: -5.0
       dvs_percent: -12.0
 
 solver: !eikonal3d.SolverConfig
   # Node spacing of the eikonal solver. With the 250 m of the model, S waves that
-  # travel along the 1 km thick zone are off by a few milliseconds, at worst by
-  # 20 ms (see docs/method.md); eikonal3d warns about this. 125 m is 2 to 3
-  # times as accurate, for 8 times the time and memory (an estimate: half an
-  # hour and 15 GB with 4 workers, 9 GB with 2).
+  # travel along the 1 km thick zone are off by a few milliseconds, some by up to
+  # about 20 ms (see docs/method.md); eikonal3d warns about this. 125 m is 2 to
+  # 3 times as accurate, for 8 times the time and memory.
   # spacing: 125.0
   # Number of stations computed in parallel.
   nworkers: 4

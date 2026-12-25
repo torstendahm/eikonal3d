@@ -85,9 +85,9 @@ spread over ±15 km in the example model, S errors reached −6.9 ms.
 
 ### Thin anomalies
 
-Waves that travel along a thin zone of low velocity are the hardest case: the
-first arrival runs along the flank of the zone, and the grid has to resolve
-it. `config_dike.yaml` has such a zone, 1 km thick (4 nodes), with −5 % in Vp
+Waves that travel along a thin zone of low or high velocity are the hardest
+case: the first arrival runs along the flank of a slow zone, or inside a fast
+one, and the grid has to resolve it. `config_dike.yaml` has such a zone, 1 km thick (4 nodes), with −5 % in Vp
 and −12 % in Vs, through the hypocentres:
 
 * Waves that *cross* the zone are accurate. In a homogeneous model with a
@@ -100,20 +100,30 @@ and −12 % in Vs, through the hypocentres:
 
   | Solver spacing | P | S |
   |---|---|---|
-  | 250 m | 0.1 ± 0.9 ms, at most 5.6 ms | 0.6 ± 3.5 ms, at most 19 ms |
-  | 125 m | 0.0 ± 0.4 ms, at most 2.9 ms | 0.1 ± 1.1 ms, at most 8.2 ms |
+  | 250 m | 0.1 ± 0.9 ms, largest 5.6 ms | 0.6 ± 3.5 ms, largest 19 ms |
+  | 125 m | 0.0 ± 0.4 ms, largest 2.9 ms | 0.1 ± 1.1 ms, largest 8.2 ms |
 
   The largest errors belong to events at the far end of the zone. For the ten
   stations within 10 km of the centre of the events, the solutions at 250 and 125 m
-  differ by 0.1 ± 0.5 ms (P) and 0.3 ± 1.8 ms (S), at most 3.7 and 15 ms.
+  differ by 0.1 ± 0.5 ms (P) and 0.3 ± 1.8 ms (S), in the extreme by 3.7 and
+  15 ms.
 * A slow zone can only delay a first arrival. Compared with the same model
   without the zone, the arrival times of the example (35 sensors, 250 m) are
   later by 5 ± 6 ms (P) and 20 ± 23 ms (S), up to 35 and 110 ms; the earliest
   are 0.9 ms (P) and 2.8 ms (S) *early*, which is the error of the solver.
 
+These numbers depend on the geometry and are not bounds. In a review of the
+code, a homogeneous box of 16 × 16 × 12 km with the same zone gave S errors of
+4.5 ± 5.5 ms (largest 27 ms) at 250 m and 1.4 ± 2.2 ms (largest 13 ms) at
+125 m; a *fast* zone (+5 % in Vp, +12 % in Vs) gave −2.1 ± 3.1 ms (largest
+12 ms) at 250 m. The grid of the model is a second limit: built at 250 m
+instead of 62.5 m, the zone of the example shifted the S times by
+0.3 ± 1.1 ms (largest 3.2 ms), which a finer `solver.spacing` does not remove
+but a finer `spacing` of the model builder does.
+
 `eikonal3d` therefore warns if an anomaly of the model builder is thinner than
-8 nodes of the solver, and names the `solver.spacing` that avoids this (125 m
-for a zone of 1 km; 8 times the computing time and memory).
+8 nodes of the solver, and names the `solver.spacing` that puts 8 nodes across
+it (125 m for a zone of 1 km; 8 times the computing time and memory).
 
 **To judge the accuracy for your own model and geometry, run once with half
 the node spacing** (`solver.spacing`) and compare the arrival times. The
