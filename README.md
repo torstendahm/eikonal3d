@@ -357,3 +357,7 @@ the output format, the figures and the command line.
   advancing fronts. *Proc. Natl. Acad. Sci.* 93, 1591–1595.
 * Fomel, S., Luo, S. & Zhao, H. (2009). Fast sweeping method for the factored
   eikonal equation. *J. Comput. Phys.* 228, 6440–6455.
+
+## License
+
+GNU General Public License, version 3 (GPLv3); see [LICENSE](LICENSE).
