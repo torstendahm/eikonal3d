@@ -8,6 +8,7 @@ section turns one of its paths into an absolute one with `expand_path`.
 from __future__ import annotations
 
 import os
+from contextlib import contextmanager
 
 import yaml
 from pyrocko import guts
@@ -19,6 +20,17 @@ guts_prefix = "eikonal3d"
 
 class InputError(Exception):
     """Problem with the configuration or an input file; reported without traceback."""
+
+
+@contextmanager
+def reading(path):
+    """Report whatever goes wrong while the file `path` is read and parsed as an InputError."""
+    try:
+        yield
+    except (InputError, OSError):
+        raise
+    except Exception as e:
+        raise InputError(f"{path}: {e}") from e
 
 
 class StationsConfig(HasPaths):
@@ -130,21 +142,36 @@ class Config(HasPaths):
 
     def problems(self):
         """Messages about values that the types alone do not rule out."""
+        paths = self.stations.stationxml_paths
+        if not paths or all(len(path) == 1 for path in paths):
+            yield "stations.stationxml_paths has to be a list of file names"
         if self.solver.nworkers < 1:
             yield "solver.nworkers has to be at least 1"
-        if self.solver.spacing is not None and self.solver.spacing <= 0.0:
+        if self.solver.spacing is not None and not self.solver.spacing > 0.0:
             yield "solver.spacing has to be positive"
-        builder, generator = self.velocity_model.builder, self.events.generator
+        if self.output.phase_p == self.output.phase_s:
+            yield "output.phase_p and output.phase_s have to differ"
+        if min(self.output.pick_noise_p, self.output.pick_noise_s, self.output.seed) < 0:
+            yield "output.pick_noise_p, pick_noise_s and seed must not be negative"
+
+        builder = self.velocity_model.builder
         if builder is not None:
-            if builder.spacing <= 0.0:
+            if not builder.spacing > 0.0:
                 yield "velocity_model.builder.spacing has to be positive"
             for name in ("east_range", "north_range", "depth_range"):
                 low, high = getattr(builder, name)
-                if high - low < 6 * builder.spacing:
+                if not high - low >= 6 * builder.spacing:
                     yield f"velocity_model.builder.{name} has to span at least 6 node spacings"
+            for anomaly in builder.anomalies:
+                if min(anomaly.sigma) <= 0.0:
+                    yield "the sigma of an anomaly has to be positive in all directions"
+                if min(anomaly.dvp_percent, anomaly.dvs_percent) <= -100.0:
+                    yield "an anomaly cannot lower the velocity by 100 % or more"
+
+        generator = self.events.generator
         if generator is not None:
-            if generator.nevents < 1:
-                yield "events.generator.nevents has to be at least 1"
+            if generator.nevents < 1 or generator.seed < 0 or not generator.half_width > 0.0:
+                yield "events.generator: nevents and half_width have to be positive, seed >= 0"
             for name in ("depth_range", "time_range"):
                 low, high = getattr(generator, name)
                 if low > high:
@@ -155,15 +182,18 @@ def load_config(path: str) -> Config:
     """Read a configuration file."""
     try:
         config = guts.load(filename=str(path))
-    except TypeError as e:  # guts was given a plain mapping where it expects a tagged object
-        raise InputError(
-            f"{path}: a section has no type tag. Every section and every anomaly starts with "
-            f"one, for example 'solver: !{guts_prefix}.SolverConfig' (see the example config.yaml)."
-        ) from e
     except KeyError as e:
         raise InputError(f"{path}: unknown type tag !{e.args[0]}") from e
-    except (guts.ArgumentError, guts.ValidationError, yaml.YAMLError) as e:
-        raise InputError(f"{path}: {e}") from e
+    except (guts.ArgumentError, guts.ValidationError, yaml.YAMLError, TypeError) as e:
+        message = " ".join(str(e).split())
+        if "positional argument" in message:  # guts was given a mapping instead of an object
+            message = (
+                "a section has no type tag. Every section and every anomaly starts with one, "
+                f"for example 'solver: !{guts_prefix}.SolverConfig' (see the example config.yaml)"
+            )
+        elif isinstance(e, TypeError):
+            message = f"a value is missing or of the wrong type ({message})"
+        raise InputError(f"{path}: {message}.") from e
     if not isinstance(config, Config):
         raise InputError(f"{path}: the first line has to be '--- !{guts_prefix}.Config'.")
     for problem in config.problems():

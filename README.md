@@ -42,18 +42,27 @@ everything (`output/plots/*.png`).
 | `eikonal3d all CONFIG` | All of the above. |
 
 The model and the catalogue are generated again only when their settings in the
-configuration have changed; a copy of the settings is kept next to the files
-(`*.settings.yaml`). `run` and `plot` stop if the files do not belong to the
-settings, and `plot` leaves out the travel-time figures if the arrival times
-are older than the model or the catalogue. To use a model or a catalogue of
-your own, remove the `builder` or `generator` section; such files are never
-overwritten unless you pass `--force`.
+configuration have changed. A record next to the files (`*.settings.yaml`)
+holds these settings and the checksums of the generated files, and a record in
+the output directory (`detections.settings.yaml`) tells what the arrival times
+were computed from. With them,
+
+* `run` and `plot` stop if the model or the catalogue is not what the `builder`
+  or `generator` section describes,
+* `plot` leaves out the travel-time figures, with a warning, if the arrival
+  times were computed from another model, catalogue, set of stations or other
+  settings,
+* a file that eikonal3d did not generate, or that was changed afterwards, is
+  never overwritten unless you pass `--force`.
+
+To use a model or a catalogue of your own, remove the `builder` or `generator`
+section.
 
 Limitations in short (details in [docs/method.md](docs/method.md)): first
 arrivals only; smooth models (a warning is printed for sharp velocity
-contrasts); flat earth, no topography; errors of a few tenths of a millisecond
-for the example, a few milliseconds in less favourable 3-D geometries, and up
-to 2 % for paths that run along the near-surface layers.
+contrasts); flat earth, no topography; solver errors of a few tenths of a
+millisecond for the example, a few milliseconds in less favourable 3-D
+geometries, and up to 2 % for paths that run along the near-surface layers.
 
 ## Input
 
@@ -107,9 +116,10 @@ curl -o meta/x2/X2.xml \
 About 180 of the 208 stations that were running in September 2025 are inside
 the example model (±32 km around Nový Kostel); the others, up to 52 km away,
 are skipped with a warning unless `east_range` and `north_range` of the model
-builder are widened. Computing time and memory grow with the number of sensors
-and the number of nodes: expect about 10 minutes for the 180 stations in the
-example model with 4 workers.
+builder are widened. Computing time grows with the number of sensors and, like
+the memory, with the number of nodes: the 180 X2 stations together with the
+permanent ones (214 sensors) take 10 to 15 minutes in the example model with
+4 workers.
 
 ### Events
 
@@ -127,7 +137,7 @@ depth = 13682.9
 ```
 
 Every event needs a name of its own, which becomes its `uid` in the output
-(qseek itself uses UUIDs), and a depth.
+(qseek itself uses UUIDs), a time and a depth.
 
 `eikonal3d events` writes such a file with events distributed uniformly in a
 box (`events.generator`: centre, half width, depth range, time range, seed).
@@ -161,7 +171,7 @@ each with a centre, standard deviations and a change of Vp and Vs in percent.
 The ranges of the box are rounded to an even number of cells. Each node gets
 the mean slowness of the 1-D model within one node spacing, so that thin
 layers keep their travel time; a discontinuity becomes a transition over two
-node spacings.
+to three node spacings.
 
 The background model of the example, `meta/west_bohemia.nd`, is the 1-D model
 of the West Bohemia swarm region of Málek et al. (2005) as tabulated by
@@ -195,8 +205,8 @@ list of `receivers` (network, station, location, coordinates) and their
 "phase_arrivals": {
   "cake:P": {
     "phase": "cake:P",
-    "model":    {"phase": "cake:P", "time": "2025-09-01T02:41:09.326781Z", "tracer": ""},
-    "observed": {"phase": "cake:P", "time": "2025-09-01T02:41:09.326781Z",
+    "model":    {"phase": "cake:P", "time": "2025-09-01T02:41:09.327608Z", "tracer": ""},
+    "observed": {"phase": "cake:P", "time": "2025-09-01T02:41:09.327608Z",
                  "detection_value": 1.0, "provider": ""},
     "station_delay": "PT0S"
   },

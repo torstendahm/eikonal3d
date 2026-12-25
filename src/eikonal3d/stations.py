@@ -9,7 +9,7 @@ from pathlib import Path
 from pyrocko import model, util
 from pyrocko.io import stationxml
 
-from .config import InputError
+from .config import InputError, reading
 
 logger = logging.getLogger(__name__)
 
@@ -31,7 +31,8 @@ def load_stations(
     stations: dict[tuple[str, str, str], model.Station] = {}
     known = set()  # (network, station) of all stations in the files, whenever they operated
     for filename in filenames:
-        inventory = stationxml.load_xml(filename=filename)
+        with reading(filename):
+            inventory = stationxml.load_xml(filename=filename)
         known |= {(n.code, s.code) for n in inventory.network_list for s in n.station_list}
         for station in inventory.get_pyrocko_stations(time=time):
             if station.location == "*":
@@ -45,7 +46,7 @@ def load_stations(
         missing = sorted(code for code, nsls in matches.items() if not nsls)
         idle = [c for c in missing if util.match_nslcs(".".join(c.split(".")[:2]), list(known))]
         reasons = {
-            f"were not operating on {util.time_to_str(time, format='%Y-%m-%d')}": idle,
+            f"have no sensor operating on {util.time_to_str(time, format='%Y-%m-%d')}": idle,
             "have no StationXML metadata": sorted(set(missing) - set(idle)),
         }
         for reason, affected in reasons.items():
@@ -62,5 +63,6 @@ def load_stations(
 
 def _read_codes(path: str) -> set[str]:
     """Station codes from a text file with one code per line; '#' starts a comment."""
-    lines = (line.split("#")[0].strip() for line in Path(path).read_text().splitlines())
+    with reading(path):
+        lines = [line.split("#")[0].strip() for line in Path(path).read_text().splitlines()]
     return {line for line in lines if line}

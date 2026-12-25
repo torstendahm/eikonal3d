@@ -190,6 +190,14 @@ def _time(text: str) -> float:
 
 def read_qseek(directory: Path, phase_p: str, phase_s: str) -> Results:
     """Read detections.json and detections_receivers.json."""
+    try:
+        return _read_qseek(directory, phase_p, phase_s)
+    except (KeyError, TypeError, ValueError) as e:
+        problem = f"{type(e).__name__}: {e}"
+        raise InputError(f"{directory}: not in the format of qseek ({problem}).") from e
+
+
+def _read_qseek(directory: Path, phase_p: str, phase_s: str) -> Results:
     with open(directory / "detections.json") as f:
         detections = [json.loads(line) for line in f]
     with open(directory / "detections_receivers.json") as f:

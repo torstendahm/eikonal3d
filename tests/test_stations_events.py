@@ -76,7 +76,7 @@ def test_selection_with_wildcards_and_codes_without_station(tmp_path, caplog):
     with caplog.at_level(logging.WARNING):
         stations = load_stations([str(path)], TIME, str(selection))
     assert [s.nsl() for s in stations] == [("XX", "NEW", "")]
-    assert "1 of 3 selected codes were not operating on 2025-09-01: XX.OLD" in caplog.text
+    assert "1 of 3 selected codes have no sensor operating on 2025-09-01: XX.OLD" in caplog.text
     assert "1 of 3 selected codes have no StationXML metadata: XX.NONE" in caplog.text
 
 

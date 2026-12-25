@@ -90,16 +90,28 @@ difference between the two runs is of the size of the error of the coarser one.
 ## Limitations
 
 * **Smooth models only.** The method is validated for models that vary
-  gradually. Behind a sharp velocity step the arrival times are wrong by
-  10–20 ms for hypocentres at 5–14 km depth (steps from 4 to 6 km/s or from 6
-  to 3.5 km/s, 250 m spacing) and by more for shallow paths, and halving the
-  spacing does not always help. Pyrocko's solver does not report this.
-  `eikonal3d` warns if the velocity changes by more than 25 % between
-  neighbouring nodes. The example model reaches 15 %.
+  gradually. Behind a sharp velocity step the arrival times are wrong by up to
+  14 ms (step from 4 to 6 km/s at 1 km depth; −3 ± 5 ms on average) or 20 ms
+  (step from 6 to 3.5 km/s at 0.5 km depth; −10 ± 6 ms), for one sensor at the
+  surface, 200 hypocentres at 5–14 km depth and 250 m spacing. Shallow paths
+  are affected more, and halving the spacing does not always help. Pyrocko's
+  solver does not report this. `eikonal3d` warns if the velocity changes by
+  more than 25 % between neighbouring nodes; the example model reaches 15 %.
+  Besides, the grid itself turns a discontinuity into a ramp between two
+  nodes, so that the times also differ from those in a model with a true
+  discontinuity.
 * **Layers thinner than the node spacing** are not resolved. The model builder
   gives each node the mean slowness of the 1-D profile around it, which keeps
-  the vertical travel time; the travel times of the example then differ from
-  those in the exact layered profile by a few tenths of a millisecond.
+  the vertical travel time through the whole profile, but not from a sensor
+  that sits inside a steep zone. Exact travel times in the grid of the example
+  (hypocentres at 8–14 km depth, up to 30 km away) are later than those in the
+  layered profile by 0.2 ± 0.2 ms (P) and 0.4 ± 0.3 ms (S), at most 0.7 and
+  1.1 ms, for a sensor at the elevation of `CZ.NKC` (564 m), and by less for
+  higher ones. The profile rises from 4.3 to 5.3 km/s between 400 and 200 m
+  elevation; for sensors in or below this zone, such as the deeper ones of the
+  borehole chain `6A.LWS00` (443 to 218 m), the difference is 0.8–2.2 ms (P)
+  and 1.4–3.7 ms (S) on average, at most 3.1 and 5.1 ms. With a node
+  spacing of 125 m in the builder it is about a third of that.
 * **First arrivals only.** At larger distances the first arrival can be a wave
   that dives into faster layers and is weak in real data.
 * **The model box.** A first arrival that would travel outside the grid is not

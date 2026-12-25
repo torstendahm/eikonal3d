@@ -21,7 +21,7 @@ import numpy as np
 from pyrocko import cake, orthodrome
 from scipy.ndimage import map_coordinates
 
-from .config import InputError, ModelBuilderConfig
+from .config import InputError, ModelBuilderConfig, reading
 from .solver import Grid
 
 logger = logging.getLogger(__name__)
@@ -130,23 +130,27 @@ class VelocityModel:
 
 
 def _read_grid(header: Path) -> tuple[tuple, np.ndarray]:
-    lines = header.read_text().splitlines()
-    fields = lines[0].split()
-    shape = tuple(int(n) for n in fields[:3])
-    origin = tuple(float(x) * KM for x in fields[3:6])
-    dx, dy, dz = (float(d) for d in fields[6:9])
-    grid_type = fields[9]
-    dtype = np.float64 if fields[10:11] == ["DOUBLE"] else np.float32
+    with reading(header):
+        lines = header.read_text().splitlines()
+        fields = lines[0].split()
+        shape = tuple(int(n) for n in fields[:3])
+        origin = tuple(float(x) * KM for x in fields[3:6])
+        dx, dy, dz = (float(d) for d in fields[6:9])
+        grid_type = fields[9]
+        dtype = np.float64 if fields[10:11] == ["DOUBLE"] else np.float32
+        transform = next((line.split() for line in lines[1:] if line.startswith("TRANSFORM")), [])
+        parameters = dict(zip(transform[2::2], transform[3::2], strict=False))
+        if "LatOrig" not in parameters or "LongOrig" not in parameters:
+            raise InputError(
+                f"{header}: no geographic origin (TRANSFORM ... LatOrig ... LongOrig)."
+            )
+        lat, lon = float(parameters["LatOrig"]), float(parameters["LongOrig"])
+        rotation = float(parameters.get("RotCW", 0.0))
     if not dx == dy == dz:
         raise InputError(f"{header}: the node spacing has to be the same in x, y and z.")
     if grid_type not in GRID_TYPES:
         raise InputError(f"{header}: unsupported grid type {grid_type}, use {list(GRID_TYPES)}.")
-
-    transform = next((line.split() for line in lines[1:] if line.startswith("TRANSFORM")), [])
-    parameters = dict(zip(transform[2::2], transform[3::2], strict=False))
-    if "LatOrig" not in parameters or "LongOrig" not in parameters:
-        raise InputError(f"{header}: no geographic origin (TRANSFORM ... LatOrig ... LongOrig).")
-    if float(parameters.get("RotCW", 0.0)) != 0.0:
+    if rotation != 0.0:
         raise InputError(f"{header}: rotated grids are not supported.")
     if transform[1] != "SIMPLE":
         logger.warning(
@@ -162,8 +166,7 @@ def _read_grid(header: Path) -> tuple[tuple, np.ndarray]:
     velocity = GRID_TYPES[grid_type](values.reshape(shape).astype(float), dx)
     if not (np.isfinite(velocity).all() and (velocity > 0.0).all()):
         raise InputError(f"{header}: the velocities have to be finite and positive.")
-    geometry = (float(parameters["LatOrig"]), float(parameters["LongOrig"]), origin, dx * KM)
-    return geometry, velocity
+    return (lat, lon, origin, dx * KM), velocity
 
 
 def build_model(config: ModelBuilderConfig) -> VelocityModel:
@@ -177,8 +180,12 @@ def build_model(config: ModelBuilderConfig) -> VelocityModel:
 
     # The profile lists every layer boundary twice, and np.interp needs
     # increasing depths: the second entry is moved down by a millimetre.
-    background = cake.load_model(config.expand_path(config.background_path))
-    profile_depth = background.profile("z") - config.background_elevation
+    path = config.expand_path(config.background_path)
+    with reading(path):
+        background = cake.load_model(path)
+        profile_depth = background.profile("z") - config.background_elevation
+    if len(profile_depth) < 2:
+        raise InputError(f"{path}: no layers.")
     profile_depth[1:][np.diff(profile_depth) == 0.0] += 1e-3
 
     # A node gets the mean slowness of the profile within one node spacing,

@@ -60,6 +60,9 @@ VIEW_AXES = ((0, 1), (0, 2), (2, 1))
 # Sides of a station on which its label can be, in the order of preference.
 SIDES = np.array([(1, 1), (-1, 1), (1, -1), (-1, -1), (1, 0), (-1, 0), (0, 1), (0, -1)])
 LABEL_SIZE = 7
+LABEL_OFFSET = 6  # points between a station and its label
+LABEL_CLEARANCE = 1.5 * LABEL_OFFSET  # points between a label and another station
+MARKER_SIZE = 5  # points from the centre of a station marker to its edge
 
 
 def _colormap(colors: list[str]) -> LinearSegmentedColormap:
@@ -159,24 +162,32 @@ def _label_stations(ax, names: list[str], positions: np.ndarray) -> None:
     points = 72 / ax.figure.dpi
     anchors = ax.transData.transform(positions) * points
     frame = ax.get_window_extent().get_points() * points
-    lower, upper = anchors - 5, anchors + 5  # corners of the boxes that are taken
+    taken = np.empty((2, 0, 2))  # lower and upper corners of the labels so far
     for name, position, anchor in zip(names, positions, anchors, strict=True):
         if np.any(anchor < frame[0]) or np.any(anchor > frame[1]):
             continue
-        size = np.array([0.68 * LABEL_SIZE * len(name), LABEL_SIZE])
-        corners = anchor + 6 * SIDES + size * (SIDES - 1) / 2  # of the eight possible boxes
+        # A label keeps clear of the other stations, so that it is closest to
+        # its own; of stations at the same place, only of the marker.
+        same_place = np.abs(anchors - anchor).max(axis=1) < MARKER_SIZE
+        margin = np.where(same_place, MARKER_SIZE, LABEL_CLEARANCE)[:, None]
+        lower = np.vstack([anchors - margin, taken[0]])
+        upper = np.vstack([anchors + margin, taken[1]])
+
+        size = np.array([0.74 * LABEL_SIZE * len(name), LABEL_SIZE])
+        corners = (
+            anchor + LABEL_OFFSET * SIDES + size * (SIDES - 1) / 2
+        )  # of the eight possible boxes
         overlap = np.minimum(corners[:, None] + size, upper) - np.maximum(corners[:, None], lower)
         inside = np.minimum(corners + size, frame[1]) - np.maximum(corners, frame[0])
         crowding = overlap.clip(0).prod(axis=2).sum(axis=1) - inside.clip(0).prod(axis=1)
         best = crowding.argmin()
         if crowding[best] > -0.95 * size.prod():
             continue
-        lower = np.vstack([lower, corners[best]])
-        upper = np.vstack([upper, corners[best] + size])
+        taken = np.hstack([taken, [[corners[best]], [corners[best] + size]]])
         ax.annotate(
             name,
             position,
-            6 * SIDES[best],
+            LABEL_OFFSET * SIDES[best],
             textcoords="offset points",
             ha=("right", "center", "left")[SIDES[best, 0] + 1],
             va=("top", "center", "bottom")[SIDES[best, 1] + 1],
@@ -360,7 +371,8 @@ def _distance_figure(tp, ts, distance, data: str) -> Figure:
     """Travel time against hypocentral distance, and Wadati diagram."""
     fig = Figure(figsize=(10, 4.9), layout="constrained")
     ax_time, ax_wadati = fig.subplots(1, 2)
-    farthest = np.unravel_index(distance.argmax(), distance.shape)
+    known = np.isfinite(tp) & np.isfinite(ts)
+    farthest = np.unravel_index(np.where(known, distance, 0.0).argmax(), distance.shape)
     for times, color, name in ((tp, BLUE, "P"), (ts, ORANGE, "S")):
         ax_time.scatter(distance / KM, times, s=5, color=color, alpha=0.35, linewidths=0)
         ax_time.annotate(
@@ -374,14 +386,15 @@ def _distance_figure(tp, ts, distance, data: str) -> Figure:
     ax_time.set(xlabel="Hypocentral distance [km]", ylabel="Travel time [s]")
     ax_time.set(xlim=(0, None), ylim=(0, None), title="Travel time against distance")
 
-    slope = (tp * (ts - tp)).sum() / (tp * tp).sum()
+    slope = (tp * (ts - tp))[known].sum() / (tp * tp)[known].sum()
+    longest = tp[known].max()
     ax_wadati.scatter(tp, ts - tp, s=5, color=GREEN, alpha=0.35, linewidths=0)
-    ax_wadati.plot([0, tp.max()], [0, slope * tp.max()], **REFERENCE_LINE)
+    ax_wadati.plot([0, longest], [0, slope * longest], **REFERENCE_LINE)
     ax_wadati.annotate(
         f"Line through the origin: slope {slope:.3f}.\n"
         f"Vp/Vs = {1 + slope:.3f} is an average along all\n"
         "ray paths, not the value at the sources.",
-        (0.6 * tp.max(), 0.6 * slope * tp.max()),
+        (0.6 * longest, 0.6 * slope * longest),
         (10, -40),
         textcoords="offset points",
     )
@@ -408,7 +421,8 @@ def _station_figure(tp, ts, labels: list[str], azimuth, epicentral, data: str) -
         ("S / P travel time", ts / tp, GREEN),
     )
     for ax, (label, values, color) in zip(ax_times, statistics, strict=True):
-        low, q1, median, q3, high = np.percentile(values[:, order], [0, 25, 50, 75, 100], axis=0)
+        quantiles = np.nanpercentile(values[:, order], [0, 25, 50, 75, 100], axis=0)
+        low, q1, median, q3, high = quantiles
         ax.hlines(rows, low, high, color=SECONDARY, linewidth=0.8)
         ax.hlines(rows, q1, q3, color=color, linewidth=5)
         ax.plot(median, rows, "o", markersize=4.5, color=INK, markeredgecolor="white")
@@ -462,7 +476,7 @@ def _direction_figure(tp, ts, distance, azimuth, epicentral) -> Figure:
         marks = ax.scatter(
             np.radians(azimuth),
             epicentral,
-            c=values.mean(axis=0),
+            c=np.nanmean(values, axis=0),
             cmap=_colormap(colors[2:]),  # light colours would vanish on the white background
             s=48,
             edgecolors="white",
@@ -490,20 +504,31 @@ def _direction_figure(tp, ts, distance, azimuth, epicentral) -> Figure:
     return fig
 
 
+def shown_times(results: Results) -> tuple[np.ndarray, np.ndarray, str]:
+    """P and S travel times that the figures show, and a description of them.
+
+    These are the "observed" times, which include the pick noise, and the
+    modelled times where an arrival has no observation.
+    """
+    picked = np.isfinite(results.observed)
+    tp, ts = np.where(picked, results.observed, results.traveltimes)
+    noise = [  # root mean square in ms: the noise has no mean
+        1e3 * np.sqrt(np.mean(difference[mask] ** 2)) if mask.any() else 0.0
+        for difference, mask in zip(results.observed - results.traveltimes, picked, strict=True)
+    ]
+    data = f"{tp.shape[0]} events at {tp.shape[1]} sensors"
+    if max(noise) >= 0.005:
+        data += f", with pick noise (standard deviation {noise[0]:.2g} ms for P, "
+        data += f"{noise[1]:.2g} ms for S)"
+    if not picked.all():
+        data += f"; {100 * (1 - picked.mean()):.0f} % of the times are modelled, not observed"
+    return tp, ts, data
+
+
 @matplotlib.rc_context(STYLE)
 def plot_traveltimes(results: Results, directory: Path) -> list[Path]:
-    """Travel times (arrival time minus origin time) against distance and direction.
-
-    The figures show the "observed" times, which include the pick noise, and
-    the modelled times where an arrival has no observation.
-    """
-    tp, ts = np.where(np.isnan(results.observed), results.traveltimes, results.observed)
-    noise = 1e3 * np.nan_to_num(results.observed - results.traveltimes).std(axis=(1, 2))
-    data = f"{tp.shape[0]} events at {tp.shape[1]} sensors"
-    if noise.max() >= 0.05:
-        data += f", with pick noise (standard deviation {noise[0]:.0f} ms for P, "
-        data += f"{noise[1]:.0f} ms for S)"
-
+    """Travel times (arrival time minus origin time) against distance and direction."""
+    tp, ts, data = shown_times(results)
     stations = local_positions(results.lat, results.lon, results.stations)
     distance = np.linalg.norm(stations - results.events[:, None], axis=2)
     # Direction of the stations as seen from the centre of the events.

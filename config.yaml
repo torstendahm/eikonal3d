@@ -9,8 +9,8 @@
 # type tag (!eikonal3d.<Name>).
 
 stations: !eikonal3d.StationsConfig
-  # StationXML files (glob patterns allowed). To use the full ELISE network, add
-  # its StationXML file here and remove `selection_path` (see README).
+  # StationXML files (glob patterns allowed). For the full ELISE network, see
+  # "Stations" in the README.
   stationxml_paths:
   - meta/stationxml/*.xml
   # Optional list of the codes to use, one per line: NET.STA or NET.STA.LOC,
