@@ -1,0 +1,89 @@
+--- !eikonal3d.Config
+# eikonal3d example with a dike-like anomaly, solved on a finer grid: the same
+# as config_dike.yaml, but with a node spacing of 125 m in the solver, which is
+# more accurate for waves that travel along the thin zone (see docs/method.md).
+# config.yaml explains the settings.
+#
+# Units: metres, m/s, seconds, UTC. Depth is positive downwards, relative to sea
+# level. Relative paths refer to the directory of this file.
+#
+# This is a Pyrocko guts file: every section, and every anomaly, starts with its
+# type tag (!eikonal3d.<Name>).
+
+stations: !eikonal3d.StationsConfig
+  # StationXML files (glob patterns allowed). For the full ELISE network, see
+  # "Stations" in the README.
+  stationxml_paths:
+  - meta/stationxml/*.xml
+  # Optional list of the codes to use, one per line: NET.STA or NET.STA.LOC,
+  # wildcards allowed (X2.*). All stations in the files if omitted.
+  selection_path: meta/stations_names_example.txt
+  # Optional: use the sensors operating at this time (default: time of the first event).
+  # time: 2025-09-01 00:00:00
+
+events: !eikonal3d.EventsConfig
+  # Catalogue used by `eikonal3d run`, in Pyrocko's event file format.
+  path: data/events.txt
+  # `eikonal3d events` writes a random catalogue to `path`. Remove this section
+  # to use a catalogue of your own.
+  generator: !eikonal3d.EventGeneratorConfig
+    nevents: 200
+    center_lat: 50.2331          # station CZ.NKC, Nový Kostel
+    center_lon: 12.4479
+    half_width: 3000.0           # uniform within +-3 km east and north
+    depth_range: [8000.0, 14000.0]
+    time_range: [2025-09-01 00:00:00, 2025-10-01 00:00:00]
+    seed: 1
+
+velocity_model: !eikonal3d.VelocityModelConfig
+  path: models/west_bohemia_dike
+  builder: !eikonal3d.ModelBuilderConfig
+    origin_lat: 50.2331          # east = north = 0 at station CZ.NKC
+    origin_lon: 12.4479
+    east_range: [-32000.0, 32000.0]
+    north_range: [-32000.0, 32000.0]
+    depth_range: [-1500.0, 20500.0]
+    spacing: 250.0
+    background_path: meta/west_bohemia.nd
+    background_elevation: 600.0
+    anomalies:
+    # An ellipsoid with the axes `length` along strike, `width` down dip and
+    # `length / aspect_ratio`, its thickness (here 1 km), across. The velocity
+    # change is largest in the centre, half of that on the surface of the
+    # ellipsoid, and falls off like a Gaussian: a tenth is left at 1.8 times
+    # that size (Vp/Vs 1.67 -> 1.80 in the centre).
+    - !eikonal3d.EllipsoidAnomaly
+      center: [0.0, 0.0, 11000.0]  # east, north, depth
+      strike: 340.0                # direction of `length`, clockwise from north
+      dip: 80.0                    # from the horizontal; dips to the right of the
+                                   # strike direction, here to the east-north-east
+                                   # (strike 160.0 for the west-south-west)
+      length: 8000.0               # along strike
+      width: 6000.0                # down dip (not the thickness)
+      aspect_ratio: 8.0            # length / thickness
+      dvp_percent: -5.0
+      dvs_percent: -12.0
+
+solver: !eikonal3d.SolverConfig
+  # Node spacing of the eikonal solver: half of the 250 m of the model, which
+  # puts 8 nodes across the 1 km thick zone. The run takes about 35 minutes and
+  # 12 GB of memory with 3 workers, instead of 100 s with config_dike.yaml.
+  spacing: 125.0
+  # Number of stations computed in parallel; each needs 3 GB at this spacing.
+  nworkers: 3
+
+output: !eikonal3d.OutputConfig
+  path: output_dike_125
+  # Phase names in the qseek-style output; "cake:P"/"cake:S" match the qseek example.
+  phase_p: cake:P
+  phase_s: cake:S
+  # Standard deviation [s] of Gaussian noise added to the "observed" arrival
+  # times. The "model" arrival times are always noise-free.
+  pick_noise_p: 0.0
+  pick_noise_s: 0.0
+  seed: 1
+
+# Optional: slice the velocity model in the figures through this point
+# [east, north, depth] instead of the centre of the events.
+# plot: !eikonal3d.PlotConfig
+#   slice_point: [-4000.0, -14000.0, 0.0]

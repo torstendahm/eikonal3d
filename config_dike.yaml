@@ -68,7 +68,7 @@ solver: !eikonal3d.SolverConfig
   # travel along the 1 km thick zone are off by a few milliseconds, some by up to
   # about 20 ms (see docs/method.md); eikonal3d warns about this. 125 m is 2 to
   # 3 times as accurate; it needs 35 minutes instead of 100 s, and 12 GB of
-  # memory with 3 workers (nworkers).
+  # memory with 3 workers: config_dike_125.yaml is this example at 125 m.
   # spacing: 125.0
   # Number of stations computed in parallel.
   nworkers: 4

@@ -194,7 +194,9 @@ north-north-west (340°) and dips 80° to the east-north-east
 (`uv run eikonal3d all config_dike.yaml`, output in `output_dike/`). Waves
 that travel along such a thin zone need a finer grid than the others: the
 program warns about it and names the `solver.spacing` to use (see "Thin
-anomalies" in [docs/method.md](docs/method.md)).
+anomalies" in [docs/method.md](docs/method.md)). `config_dike_125.yaml` is
+the same example with that spacing, 125 m; it takes about 35 minutes and 12 GB
+of memory and writes to `output_dike_125/`.
 
 ![Vp/Vs of the model with a dike-like anomaly](docs/figures/dike_model_vpvs.png)
 

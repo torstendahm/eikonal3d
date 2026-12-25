@@ -133,7 +133,7 @@ def test_mistakes_in_the_configuration_are_explained(config_path, old, new, mess
         main(["run", str(config_path)])
 
 
-@pytest.mark.parametrize("name", ["config.yaml", "config_dike.yaml"])
+@pytest.mark.parametrize("name", ["config.yaml", "config_dike.yaml", "config_dike_125.yaml"])
 def test_example_configurations_are_valid(name):
     config = load_config(META.parent / name)
     assert config.velocity_model.builder.anomalies
