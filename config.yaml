@@ -36,8 +36,9 @@ events: !eikonal3d.EventsConfig
 velocity_model: !eikonal3d.VelocityModelConfig
   # NonLinLoc 3-D grid files <path>.P.mod.hdr/.buf and <path>.S.mod.hdr/.buf
   path: models/west_bohemia
-  # `eikonal3d model` builds the grid files from a 1-D model plus Gaussian
-  # anomalies. Remove this section to use grid files of your own.
+  # `eikonal3d model` builds the grid files from a 1-D model plus velocity
+  # anomalies: Gaussian ones as below, or thin inclined ellipsoids like a dike
+  # (see config_dike.yaml). Remove this section to use grid files of your own.
   builder: !eikonal3d.ModelBuilderConfig
     origin_lat: 50.2331          # east = north = 0 at station CZ.NKC
     origin_lon: 12.4479

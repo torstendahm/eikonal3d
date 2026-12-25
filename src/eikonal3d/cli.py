@@ -23,6 +23,8 @@ logger = logging.getLogger("eikonal3d")
 KM = 1000.0
 MAX_CONTRAST = 0.25
 """Velocity difference between neighbouring nodes above which the solver is not validated."""
+MIN_NODES_ACROSS = 8
+"""Nodes across an anomaly below which waves that travel along it are not accurate."""
 RUN_RECORD = "detections.settings.yaml"
 """File in the output directory that tells what the arrival times were computed from."""
 BYTES_PER_NODE = 64
@@ -219,6 +221,20 @@ def load_inputs(config: Config) -> tuple[VelocityModel, list[model.Station], lis
             "The velocity model has sharp contrasts. The solver is validated for smooth "
             "models; behind a discontinuity, arrival times can be wrong by tens of "
             "milliseconds (see docs/method.md)."
+        )
+    builder = config.velocity_model.builder
+    anomalies = builder.anomalies if builder is not None else []
+    thinnest = min((anomaly.thickness for anomaly in anomalies), default=np.inf)
+    if thinnest < MIN_NODES_ACROSS * velocity_model.spacing:
+        logger.warning(
+            "The thinnest anomaly of the model is %g m thick, fewer than %d nodes of the solver "
+            "(%g m spacing). Arrival times of waves that travel along it can be wrong by "
+            "10 ms and more; a solver.spacing of %g m or less is more accurate (see "
+            "docs/method.md).",
+            thinnest,
+            MIN_NODES_ACROSS,
+            velocity_model.spacing,
+            thinnest / MIN_NODES_ACROSS,
         )
 
     path = config.events.expand_path(config.events.path)

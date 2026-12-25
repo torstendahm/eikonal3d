@@ -170,7 +170,7 @@ def _read_grid(header: Path) -> tuple[tuple, np.ndarray]:
 
 
 def build_model(config: ModelBuilderConfig) -> VelocityModel:
-    """Create a model from a 1-D background model (pyrocko.cake) and Gaussian anomalies."""
+    """Create a model from a 1-D background model (pyrocko.cake) and velocity anomalies."""
     ranges = (config.east_range, config.north_range, config.depth_range)
     origin = np.array([r[0] for r in ranges])
     # An even number of cells, as the solver needs an odd number of nodes.
@@ -204,9 +204,8 @@ def build_model(config: ModelBuilderConfig) -> VelocityModel:
     )
 
     for anomaly in config.anomalies:
-        offsets = zip((east, north, depth), anomaly.center, anomaly.sigma, strict=True)
-        shape_function = np.exp(-0.5 * sum(((x - c) / s) ** 2 for x, c, s in offsets))
-        vp *= 1.0 + anomaly.dvp_percent / 100.0 * shape_function
-        vs *= 1.0 + anomaly.dvs_percent / 100.0 * shape_function
+        change = anomaly.shape(east, north, depth)
+        vp *= 1.0 + anomaly.dvp_percent / 100.0 * change
+        vs *= 1.0 + anomaly.dvs_percent / 100.0 * change
 
     return VelocityModel(config.origin_lat, config.origin_lon, origin, config.spacing, vp, vs)

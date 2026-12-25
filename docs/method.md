@@ -83,6 +83,38 @@ recorded far behind it. In the same review, a −8 % anomaly of 2 km width at
 for targets 16–23 km away, and −1.8 and −3.1 ms at 125 m. With receivers
 spread over ±15 km in the example model, S errors reached −6.9 ms.
 
+### Thin anomalies
+
+Waves that travel along a thin zone of low velocity are the hardest case: the
+first arrival runs along the flank of the zone, and the grid has to resolve
+it. `config_dike.yaml` has such a zone, 1 km thick (4 nodes), with −5 % in Vp
+and −12 % in Vs, through the hypocentres:
+
+* Waves that *cross* the zone are accurate. In a homogeneous model with a
+  zone of that thickness, the delay of a wave that crosses it at a right angle
+  (23 ms for P at −10 %, 83 ms for S at −20 %) is within 0.1 ms (P) and 0.3 ms
+  (S) of the integral along the straight path (`tests/test_velocity.py`).
+* Waves that travel *along* it are less accurate. For the four stations
+  closest to the upward continuation of the zone (200 events, model box
+  reduced to ±12 km), compared with a solution at 62.5 m spacing:
+
+  | Solver spacing | P | S |
+  |---|---|---|
+  | 250 m | 0.1 ± 0.9 ms, at most 5.6 ms | 0.6 ± 3.5 ms, at most 19 ms |
+  | 125 m | 0.0 ± 0.4 ms, at most 2.9 ms | 0.1 ± 1.1 ms, at most 8.2 ms |
+
+  The largest errors belong to events at the far end of the zone. For the ten
+  stations within 10 km of the centre of the events, the solutions at 250 and 125 m
+  differ by 0.1 ± 0.5 ms (P) and 0.3 ± 1.8 ms (S), at most 3.7 and 15 ms.
+* A slow zone can only delay a first arrival. Compared with the same model
+  without the zone, the arrival times of the example (35 sensors, 250 m) are
+  later by 5 ± 6 ms (P) and 20 ± 23 ms (S), up to 35 and 110 ms; the earliest
+  are 0.9 ms (P) and 2.8 ms (S) *early*, which is the error of the solver.
+
+`eikonal3d` therefore warns if an anomaly of the model builder is thinner than
+8 nodes of the solver, and names the `solver.spacing` that avoids this (125 m
+for a zone of 1 km; 8 times the computing time and memory).
+
 **To judge the accuracy for your own model and geometry, run once with half
 the node spacing** (`solver.spacing`) and compare the arrival times. The
 difference between the two runs is of the size of the error of the coarser one.

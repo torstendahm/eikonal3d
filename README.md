@@ -62,7 +62,9 @@ Limitations in short (details in [docs/method.md](docs/method.md)): first
 arrivals only; smooth models (a warning is printed for sharp velocity
 contrasts); flat earth, no topography; solver errors of a few tenths of a
 millisecond for the example, a few milliseconds in less favourable 3-D
-geometries, and up to 2 % for paths that run along the near-surface layers.
+geometries (up to 20 ms for S waves along a thin slow zone, see
+`config_dike.yaml`), and up to 2 % for paths that run along the near-surface
+layers.
 
 ## Input
 
@@ -166,8 +168,31 @@ imports it as well (not tested here). Requirements:
 If you do not have a model, `eikonal3d model` builds one in a simple way
 (`velocity_model.builder`): a 1-D background model in the `nd` format of
 `pyrocko.cake` (depth [km], Vp, Vs [km/s], density per line; two lines with
-the same depth make a discontinuity) plus any number of Gaussian anomalies,
-each with a centre, standard deviations and a change of Vp and Vs in percent.
+the same depth make a discontinuity) plus any number of anomalies, each with
+a centre and a change of Vp and Vs in percent there:
+
+* `!eikonal3d.GaussianAnomaly`: a Gaussian with the standard deviations
+  `sigma` in east, north and depth direction.
+* `!eikonal3d.EllipsoidAnomaly`: a thin, inclined ellipsoid, like a dike or a
+  fault zone. Its axes are `length` along `strike`, `width` down `dip` and
+  `length / aspect_ratio`, its thickness, across. Strike and dip are those of
+  a fault in Pyrocko: the strike in degrees clockwise from north, the dip from
+  the horizontal, and the ellipsoid dips to the right of the strike direction
+  (add 180° to the strike for the other side). The velocity change is largest
+  in the centre, half of that on the surface of the ellipsoid, and falls off
+  like a Gaussian. The thickness has to be at least two node spacings.
+
+`config_dike.yaml` is the example with such an anomaly in place of the
+Gaussian ones: a zone of low velocities and high Vp/Vs through the
+hypocentres, 8 km long, 6 km wide and 1 km thick, that strikes
+north-north-west (340°) and dips 80° to the east-north-east
+(`uv run eikonal3d all config_dike.yaml`, output in `output_dike/`). Waves
+that travel along such a thin zone need a finer grid than the others: the
+program warns about it and names the `solver.spacing` to use (see "Thin
+anomalies" in [docs/method.md](docs/method.md)).
+
+![Vp/Vs of the model with a dike-like anomaly](docs/figures/dike_model_vpvs.png)
+
 The ranges of the box are rounded to an even number of cells. Each node gets
 the mean slowness of the 1-D model within one node spacing, so that thin
 layers keep their travel time; a discontinuity becomes a transition over two
@@ -292,8 +317,8 @@ and a factored form of the travel time.
 | P and S in the 3-D example, against ray bending | | −0.1 ± 0.3 and −0.3 ± 0.7 ms, at most 1.0 and 2.1 ms |
 
 These numbers hold for the geometry of the example. Rays through strong
-anomalies to distant receivers, paths along the thin near-surface layers and
-models with sharp contrasts are less accurate.
+anomalies to distant receivers, rays along thin slow zones, paths along the
+thin near-surface layers and models with sharp contrasts are less accurate.
 [docs/method.md](docs/method.md) has the method, the full table, the checks
 in 3-D and the limitations. To judge the accuracy for your own model, run once
 with half the node spacing (`solver.spacing`) and compare.
@@ -301,7 +326,7 @@ with half the node spacing (`solver.spacing`) and compare.
 ## Development
 
 ```sh
-uv run pytest          # about 30 s
+uv run pytest          # about 40 s
 uv run ruff check
 uv run ruff format
 ```
@@ -309,8 +334,9 @@ uv run ruff format
 `tests/test_solver.py` checks the solver against exact solutions: a
 homogeneous model, a model with an oblique velocity gradient, and layered
 models for which `tests/reference.py` traces rays analytically. The other
-tests cover the model files and the model builder, the station selection, the
-output format and the command line.
+tests cover the model files and the model builder with its anomalies (among
+them the delay of waves that cross a dike-like zone), the station selection,
+the output format, the figures and the command line.
 
 ## References
 

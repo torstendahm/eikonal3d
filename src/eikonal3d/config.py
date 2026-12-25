@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 from contextlib import contextmanager
 
+import numpy as np
 import yaml
 from pyrocko import guts
 from pyrocko.guts import Float, Int, List, Object, String, Timestamp, Tuple
@@ -66,17 +67,106 @@ class EventsConfig(HasPaths):
     )
 
 
-class GaussianAnomaly(Object):
-    """Velocity perturbation with a Gaussian shape."""
+class Anomaly(Object):
+    """Velocity perturbation of the background model: its size in the centre, and a shape."""
 
     center = Tuple.T(3, Float.T(), help="East, north and depth below sea level.")
-    sigma = Tuple.T(3, Float.T(), help="Standard deviation in east, north and depth direction.")
     dvp_percent = Float.T(default=0.0, help="P-velocity change in the centre.")
     dvs_percent = Float.T(default=0.0, help="S-velocity change in the centre.")
 
+    def shape(self, east, north, depth):
+        """Share of the velocity change at the given positions: 1 in the centre, 0 far away."""
+        raise NotImplementedError
+
+    @property
+    def thickness(self) -> float:
+        """Smallest extent: between the points with half of the velocity change."""
+        raise NotImplementedError
+
+    def problems(self, spacing: float):
+        """Messages about values that cannot be used in a grid with this node spacing."""
+        if min(self.dvp_percent, self.dvs_percent) <= -100.0:
+            yield "an anomaly cannot lower the velocity by 100 % or more"
+
+
+class GaussianAnomaly(Anomaly):
+    """Velocity perturbation with a Gaussian shape along east, north and depth."""
+
+    sigma = Tuple.T(3, Float.T(), help="Standard deviation in east, north and depth direction.")
+
+    def shape(self, east, north, depth):
+        offsets = zip((east, north, depth), self.center, self.sigma, strict=True)
+        return np.exp(-0.5 * sum(((x - c) / s) ** 2 for x, c, s in offsets))
+
+    @property
+    def thickness(self) -> float:
+        return 2.0 * np.sqrt(2.0 * np.log(2.0)) * min(self.sigma)
+
+    def problems(self, spacing):
+        yield from super().problems(spacing)
+        if min(self.sigma) <= 0.0:
+            yield "the sigma of an anomaly has to be positive in all directions"
+
+
+class EllipsoidAnomaly(Anomaly):
+    """Velocity perturbation in a thin, inclined ellipsoid, like a dike or a fault zone.
+
+    The ellipsoid has the axes `length` along strike, `width` down dip and
+    `length / aspect_ratio`, its thickness, across. The velocity change is
+    largest in the centre, half of that on the surface of the ellipsoid, and
+    falls off like a Gaussian.
+    """
+
+    strike = Float.T(default=0.0, help="Direction of the long axis, clockwise from north [deg].")
+    dip = Float.T(
+        default=90.0,
+        help="Angle from the horizontal, 0 to 90 deg. As for a fault, the ellipsoid dips to the "
+        "right of the strike direction; add 180 deg to the strike for the other side.",
+    )
+    length = Float.T(help="Extent along strike.")
+    width = Float.T(help="Extent down dip.")
+    aspect_ratio = Float.T(default=10.0, help="Length divided by thickness.")
+
+    @property
+    def thickness(self) -> float:
+        return min(self.length / self.aspect_ratio, self.length, self.width)
+
+    def axes(self) -> np.ndarray:
+        """Unit vectors (east, north, down) along strike, down dip and across."""
+        strike, dip = np.radians([self.strike, self.dip])
+        return np.array(
+            [
+                [np.sin(strike), np.cos(strike), 0.0],
+                [np.cos(strike) * np.cos(dip), -np.sin(strike) * np.cos(dip), np.sin(dip)],
+                [np.cos(strike) * np.sin(dip), -np.sin(strike) * np.sin(dip), -np.cos(dip)],
+            ]
+        )
+
+    def shape(self, east, north, depth):
+        offset = [x - c for x, c in zip((east, north, depth), self.center, strict=True)]
+        extents = (self.length, self.width, self.length / self.aspect_ratio)
+        radius_squared = sum(
+            (2.0 * sum(o * a for o, a in zip(offset, axis, strict=True)) / extent) ** 2
+            for axis, extent in zip(self.axes(), extents, strict=True)
+        )
+        return 0.5**radius_squared
+
+    def problems(self, spacing):
+        yield from super().problems(spacing)
+        if not min(self.length, self.width, self.aspect_ratio) > 0.0:
+            yield "length, width and aspect_ratio of an ellipsoid anomaly have to be positive"
+        elif not self.thickness >= 2.0 * spacing:
+            yield (
+                f"an ellipsoid anomaly of {self.thickness:g} m "
+                "length, width or thickness (length / aspect_ratio) is not resolved by the grid; "
+                f"at least two node spacings ({2.0 * spacing:g} m) are needed"
+            )
+        if not 0.0 <= self.dip <= 90.0:
+            yield "the dip of an ellipsoid anomaly has to be between 0 and 90 degrees"
+
 
 class ModelBuilderConfig(HasPaths):
-    """3-D model made of a 1-D background model and Gaussian anomalies."""
+    """3-D model made of a 1-D background model and velocity anomalies."""
 
     origin_lat = Float.T(help="Geographic position of the point east = north = 0.")
     origin_lon = Float.T()
@@ -90,7 +180,10 @@ class ModelBuilderConfig(HasPaths):
     background_elevation = Float.T(
         default=0.0, help="Elevation above sea level of depth 0 of the 1-D model."
     )
-    anomalies = List.T(GaussianAnomaly.T())
+    anomalies = List.T(
+        Anomaly.T(),
+        help="Any number of GaussianAnomaly and EllipsoidAnomaly; their changes multiply.",
+    )
 
 
 class VelocityModelConfig(HasPaths):
@@ -163,10 +256,7 @@ class Config(HasPaths):
                 if not high - low >= 6 * builder.spacing:
                     yield f"velocity_model.builder.{name} has to span at least 6 node spacings"
             for anomaly in builder.anomalies:
-                if min(anomaly.sigma) <= 0.0:
-                    yield "the sigma of an anomaly has to be positive in all directions"
-                if min(anomaly.dvp_percent, anomaly.dvs_percent) <= -100.0:
-                    yield "an anomaly cannot lower the velocity by 100 % or more"
+                yield from anomaly.problems(builder.spacing)
 
         generator = self.events.generator
         if generator is not None:

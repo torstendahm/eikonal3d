@@ -4,7 +4,8 @@ import numpy as np
 import pytest
 from pyrocko import model as pyrocko_model
 
-from eikonal3d.config import GaussianAnomaly, InputError, ModelBuilderConfig
+from eikonal3d.config import EllipsoidAnomaly, GaussianAnomaly, InputError, ModelBuilderConfig
+from eikonal3d.solver import Solver
 from eikonal3d.velocity import VelocityModel, build_model
 
 
@@ -158,3 +159,110 @@ def test_builder(tmp_path):
     assert model.vp[i + 2, j, k] == pytest.approx(one_sigma)
     assert model.vp[i, j + 4, k] == pytest.approx(one_sigma)
     assert model.vp[i, j, k + 1] == pytest.approx(one_sigma)
+
+
+# A dike that strikes north-north-west and dips steeply to the east-north-east.
+DIKE = EllipsoidAnomaly(
+    center=(1000.0, -500.0, 6000.0),
+    strike=340.0,
+    dip=80.0,
+    length=12000.0,
+    width=8000.0,
+    aspect_ratio=12.0,
+    dvp_percent=-10.0,
+    dvs_percent=-20.0,
+)
+# Its axes, written out: along strike, down dip (towards azimuth 70 degrees) and across.
+UP, TO_70_DEGREES = np.array([0.0, 0.0, -1.0]), np.array([0.9397, 0.3420, 0.0])
+ALONG = np.array([-0.3420, 0.9397, 0.0])
+DOWN_DIP = 0.1736 * TO_70_DEGREES - 0.9848 * UP
+ACROSS = 0.9848 * TO_70_DEGREES + 0.1736 * UP
+
+
+def test_ellipsoid_anomaly_has_the_given_strike_dip_and_size():
+    def share(offset):
+        return float(DIKE.shape(*(np.array(DIKE.center) + offset)))
+
+    assert DIKE.thickness == 1000.0
+    assert share(np.zeros(3)) == 1.0
+    # Half of the change on the surface of the ellipsoid, at the ends of its three axes.
+    for extent, axis in ((12000.0, ALONG), (8000.0, DOWN_DIP), (1000.0, ACROSS)):
+        for end in (-0.5, 0.5):
+            assert share(end * extent * axis) == pytest.approx(0.5, abs=2e-3)
+        assert share(extent * axis) == pytest.approx(0.5**4, abs=2e-3)  # a Gaussian
+    # It dips to the right of the strike direction: not to the west-south-west.
+    assert share(4000.0 * DOWN_DIP * [-1.0, -1.0, 1.0]) < 0.01
+
+    # Vertical, the dip direction does not matter; horizontal, the strike only turns it.
+    vertical = EllipsoidAnomaly(center=(0.0, 0.0, 0.0), strike=90.0, length=8000.0, width=4000.0)
+    for offset, extent in (([1, 0, 0], 8000.0), ([0, 0, 1], 4000.0), ([0, 1, 0], 800.0)):
+        for end in (-0.5, 0.5):
+            assert vertical.shape(*(end * extent * np.array(offset))) == pytest.approx(0.5)
+    sill = EllipsoidAnomaly(center=(0.0, 0.0, 0.0), dip=0.0, length=8000.0, width=4000.0)
+    for offset, extent in (([0, 1, 0], 8000.0), ([1, 0, 0], 4000.0), ([0, 0, 1], 800.0)):
+        for end in (-0.5, 0.5):
+            assert sill.shape(*(end * extent * np.array(offset))) == pytest.approx(0.5)
+
+
+@pytest.fixture(scope="module")
+def dike_model(tmp_path_factory):
+    directory = tmp_path_factory.mktemp("dike")
+    (directory / "homogeneous.nd").write_text("0.0 5.0 3.0 2.6\n20.0 5.0 3.0 2.6\n")
+    config = ModelBuilderConfig(
+        origin_lat=50.2,
+        origin_lon=12.4,
+        east_range=(-7000.0, 9000.0),
+        north_range=(-8000.0, 8000.0),
+        depth_range=(0.0, 12000.0),
+        spacing=250.0,
+        background_path="homogeneous.nd",
+        anomalies=[DIKE],
+    )
+    config.set_basepath(str(directory))
+    return build_model(config)
+
+
+def test_builder_with_ellipsoid_anomaly(dike_model):
+    east, north, depth = np.meshgrid(*dike_model.axes, indexing="ij", sparse=True)
+    share = DIKE.shape(east, north, depth)
+    assert dike_model.vp == pytest.approx(5000.0 * (1.0 - 0.1 * share))
+    assert dike_model.vs == pytest.approx(3000.0 * (1.0 - 0.2 * share))
+    centre = np.array([DIKE.center])
+    assert dike_model.grid("P").linear(centre) == pytest.approx(4500.0)
+    assert dike_model.grid("S").linear(centre) == pytest.approx(2400.0)
+    # In map view through the centre, the slow zone is long along strike and thin across.
+    slow = dike_model.grid("P").linear(centre + 3000.0 * ALONG)
+    assert slow == pytest.approx(5000.0 * (1.0 - 0.1 * 0.5**0.25), rel=2e-3)
+    assert dike_model.grid("P").linear(centre + 3000.0 * ACROSS) == pytest.approx(5000.0)
+
+
+@pytest.mark.parametrize(
+    ("phase", "velocity", "change"), [("P", 5000.0, -0.1), ("S", 3000.0, -0.2)]
+)
+def test_waves_that_cross_the_dike_are_late(dike_model, phase, velocity, change):
+    centre = np.array(DIKE.center)
+    solver = Solver(dike_model.grid(phase))
+    # Straight across through the centre, 4 km to each side: the sheet is too
+    # wide to go around, and the delay is that of the straight path.
+    s = np.linspace(-4000.0, 4000.0, 80001)
+    slowness = 1.0 / (velocity * (1.0 + change * 0.5 ** ((2.0 * s / 1000.0) ** 2)))
+    straight = np.trapezoid(slowness, s)
+    delay = straight - 8000.0 / velocity
+    assert delay > 0.02  # 23 ms for P, 86 ms for S
+    crossing = solver.traveltimes(centre + 4000.0 * ACROSS, np.array([centre - 4000.0 * ACROSS]))
+    assert crossing[0] == pytest.approx(straight, abs=0.04 * delay)
+
+    # Along the dike, 4 km to its side, nothing is late.
+    beside = solver.traveltimes(
+        centre + 4000.0 * ACROSS - 3000.0 * ALONG,
+        np.array([centre + 4000.0 * ACROSS + 3000.0 * ALONG + 2000.0 * DOWN_DIP]),
+    )
+    assert beside[0] == pytest.approx(np.hypot(6000.0, 2000.0) / velocity, abs=3e-4)
+
+    # Down the middle of the dike, the first wave runs along the edge of the
+    # slow zone: it is earlier than the straight one, but later than one that
+    # only has to leave the dike.
+    s = np.linspace(-3000.0, 3000.0, 60001)
+    straight = np.trapezoid(1.0 / (velocity * (1.0 + change * 0.5 ** ((s / 4000.0) ** 2))), s)
+    inside = solver.traveltimes(centre - 3000.0 * DOWN_DIP, np.array([centre + 3000.0 * DOWN_DIP]))
+    assert 6000.0 / velocity + 0.5 * delay < inside[0] < straight - 0.5 * delay

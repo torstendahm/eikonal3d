@@ -60,10 +60,25 @@ def test_configuration(config_path):
     assert config.velocity_model.builder.anomalies == []
 
 
+def ellipsoid(**values) -> tuple[str, str]:
+    """Replacement that adds an ellipsoid anomaly to CONFIG, whose node spacing is 500 m."""
+    settings = {"length": 8000.0, "width": 4000.0, "aspect_ratio": 8.0, "dip": 80.0} | values
+    lines = [f"      {key}: {value}" for key, value in settings.items()]
+    anomaly = (
+        "    anomalies:\n    - !eikonal3d.EllipsoidAnomaly\n      center: [0.0, 0.0, 6000.0]\n"
+    )
+    old = "    background_elevation: 600.0"
+    return old, old + "\n" + anomaly + "\n".join(lines)
+
+
 @pytest.mark.parametrize(
     "old, new, message",
     [
         ("nworkers: 2", "workers: 2", "workers"),
+        (*ellipsoid(dip=100.0), "dip of an ellipsoid anomaly has to be between 0 and 90"),
+        (*ellipsoid(width=0.0), "length, width and aspect_ratio .* have to be positive"),
+        (*ellipsoid(aspect_ratio=10.0), "800 m .* is not resolved by the grid; .*1000 m"),
+        (*ellipsoid(dvs_percent=-100.0), "cannot lower the velocity by 100 %"),
         ("nworkers: 2", "nworkers: 0", "solver.nworkers has to be at least 1"),
         ("--- !eikonal3d.Config\n", "", "first line has to be '--- !eikonal3d.Config'"),
         ("solver: !eikonal3d.SolverConfig", "solver:", "has no type tag"),
@@ -96,10 +111,30 @@ def test_mistakes_in_the_configuration_are_explained(config_path, old, new, mess
         main(["run", str(config_path)])
 
 
-def test_example_configuration_is_valid():
-    config = load_config(META.parent / "config.yaml")
-    assert config.velocity_model.builder is not None
+@pytest.mark.parametrize("name", ["config.yaml", "config_dike.yaml"])
+def test_example_configurations_are_valid(name):
+    config = load_config(META.parent / name)
+    assert config.velocity_model.builder.anomalies
     assert config.events.generator is not None
+
+
+def test_configuration_with_an_ellipsoid_anomaly(config_path):
+    config_path.write_text(CONFIG.replace(*ellipsoid(strike=340.0, dvp_percent=-5.0)))
+    (anomaly,) = load_config(config_path).velocity_model.builder.anomalies
+    assert (anomaly.strike, anomaly.dip, anomaly.thickness) == (340.0, 80.0, 1000.0)
+    main(["model", str(config_path)])
+    main(["model", str(config_path)])  # up to date
+
+
+def test_thin_anomalies_are_reported(config_path, caplog):
+    main(["events", str(config_path)])
+    for values, warned in (({}, True), ({"aspect_ratio": 2.0}, False)):
+        config_path.write_text(CONFIG.replace(*ellipsoid(**values)))
+        main(["model", str(config_path)])
+        caplog.clear()
+        main(["plot", str(config_path)])
+        assert ("anomaly of the model is 1000 m thick, fewer than 8 nodes" in caplog.text) == warned
+        assert ("a solver.spacing of 125 m or less" in caplog.text) == warned
 
 
 def test_all_steps(config_path, caplog):
