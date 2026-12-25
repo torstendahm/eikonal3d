@@ -76,8 +76,9 @@ velocity_model: !eikonal3d.VelocityModelConfig
 
 solver: !eikonal3d.SolverConfig
   # Node spacing of the eikonal solver; the model is resampled if it differs from
-  # the spacing of the grid files. Half the spacing costs 8 times the time and
-  # memory. Comparing the two runs shows how accurate the arrival times are.
+  # the spacing of the grid files. Half the spacing costs 8 times the memory and
+  # 10 to 20 times the time. Comparing the two runs shows how accurate the
+  # arrival times are.
   # spacing: 125.0
   # Number of stations computed in parallel.
   nworkers: 4

@@ -103,10 +103,14 @@ and −12 % in Vs, through the hypocentres:
   | 250 m | 0.1 ± 0.9 ms, largest 5.6 ms | 0.6 ± 3.5 ms, largest 19 ms |
   | 125 m | 0.0 ± 0.4 ms, largest 2.9 ms | 0.1 ± 1.1 ms, largest 8.2 ms |
 
-  The largest errors belong to events at the far end of the zone. For the ten
-  stations within 10 km of the centre of the events, the solutions at 250 and 125 m
-  differ by 0.1 ± 0.5 ms (P) and 0.3 ± 1.8 ms (S), in the extreme by 3.7 and
-  15 ms.
+  The largest errors belong to events at the far end of the zone.
+* For all 35 sensors of the example, the solutions at 250 and 125 m differ by
+  0.0 ± 0.6 ms (P) and 0.1 ± 2.0 ms (S). 95 % of the S times agree within
+  3.6 ms and 99 % within 8 ms; the largest differences, 5 ms (P) and 18 ms
+  (S), are at the stations in the strike direction of the zone (`SX.GUNZ`,
+  `SX.WERD`, `SX.WERN`, `WB.LBC`). At the 13 sensors more than 5 km off the
+  plane of the zone the S times differ by −0.2 ± 1.2 ms. The slope of the
+  Wadati diagram is the same (Vp/Vs = 1.674).
 * A slow zone can only delay a first arrival. Compared with the same model
   without the zone, the arrival times of the example (35 sensors, 250 m) are
   later by 5 ± 6 ms (P) and 20 ± 23 ms (S), up to 35 and 110 ms; the earliest
@@ -123,7 +127,9 @@ but a finer `spacing` of the model builder does.
 
 `eikonal3d` therefore warns if an anomaly of the model builder is thinner than
 8 nodes of the solver, and names the `solver.spacing` that puts 8 nodes across
-it (125 m for a zone of 1 km; 8 times the computing time and memory).
+it (125 m for a zone of 1 km). Half the spacing needs 8 times the memory and
+10 to 20 times the time: the example at 125 m took 35 minutes with 3 workers
+and about 12 GB, against 100 s with 4 workers at 250 m.
 
 **To judge the accuracy for your own model and geometry, run once with half
 the node spacing** (`solver.spacing`) and compare the arrival times. The
